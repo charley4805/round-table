@@ -260,7 +260,9 @@ def load_ignore(repo: Path) -> list[str]:
 
 
 def ignored(rel: str, patterns: list[str]) -> bool:
-    rel = rel.replace("\\", "/").lstrip("./")
+    rel = rel.replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
     for pattern in patterns:
         p = pattern.rstrip("/")
         anchored = p.startswith("/")

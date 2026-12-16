@@ -1,0 +1,420 @@
+"""Round Table pipeline tests: findings parsing and anchoring, clustering, the full table against
+fake CLIs in a disposable git repository, dispositions, stats and every connector's dry run.
+No model is called."""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "skills/round-table/scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(name, module)
+    spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+F = load("findings")
+table = load("table")
+connectors = load("connectors")
+
+FAKE = r'''
+import json, os, re, sys
+from pathlib import Path
+argv = sys.argv[1:]
+if argv in (['--version'], ['login', 'status'], ['auth', 'status'], ['models']):
+    print('fake 1.0'); sys.exit(0)
+if argv[:2] == ['mcp', 'list']:
+    print('[]'); sys.exit(0)
+codex = argv[:1] == ['exec']
+gemini = '--output-format' in argv and argv[argv.index('--output-format') + 1] == 'stream-json'
+seat = 'codex' if codex else 'gemini' if gemini else 'claude'
+if gemini:
+    brief = Path(re.search(r'Read the brief at (.+?) with read_file', argv[argv.index('-p') + 1]).group(1)).read_text()
+else:
+    brief = sys.stdin.read()
+log = Path(os.environ['FAKE_LOG'])
+with log.open('a') as f:
+    f.write(json.dumps({'seat': seat, 'argv': argv, 'cross': '# Cross-examination' in brief}) + '\n')
+kind = 'CROSS' if '# Cross-examination' in brief else 'ANSWER'
+answer = os.environ.get(f'FAKE_{kind}_{seat.upper()}', 'no json here')
+session = '11111111-1111-4111-8111-111111111111'
+if codex:
+    Path(argv[argv.index('-o') + 1]).write_text(answer)
+    print(json.dumps({'type': 'thread.started', 'thread_id': session}))
+    print(json.dumps({'type': 'turn.completed', 'usage': {}}))
+elif gemini:
+    print(json.dumps({'event': 'init', 'init': {'model': 'gemini-fake'}}))
+    print(json.dumps({'event': 'result', 'result': {'conversation_id': session, 'status': 'SUCCESS', 'response': answer}}))
+else:
+    print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': session,
+                      'result': answer, 'modelUsage': {'claude-fake': {}}}))
+'''
+
+APP_V1 = """def total(items):
+    s = 0
+    for i in items:
+        s += i.price
+    return s
+"""
+APP_V2 = """def total(items, discount):
+    s = 0
+    for i in range(1, len(items)):
+        s += items[i].price
+    return s / discount
+
+
+def lookup(db, user_id, org_id):
+    return db.execute("SELECT * FROM users WHERE id = " + user_id)
+"""
+
+
+def review_json(findings, verdict="REVISE"):
+    return "Here is my review.\n```json\n" + json.dumps({
+        "verdict": verdict, "summary": "s", "findings": findings, "coverage": ["app.py"], "limitations": []
+    }) + "\n```\n"
+
+
+OFF_BY_ONE = {"id": "F1", "title": "Loop skips the first item", "severity": "high", "category": "correctness",
+              "path": "app.py", "line_start": 3, "line_end": 3,
+              "quote": "for i in range(1, len(items)):",
+              "evidence": "range starts at 1 so items[0] is never added; total([a,b]) returns only b.",
+              "fix": "iterate over all items", "confidence": "high"}
+OFF_BY_ONE_2 = {**OFF_BY_ONE, "id": "G7", "title": "First element dropped from the sum", "line_start": 2,
+                "line_end": 4, "quote": "for i in range(1, len(items)):\n        s += items[i].price",
+                "evidence": "Index starts at 1, so the first item is skipped and the sum is wrong."}
+SQLI = {"id": "G2", "title": "SQL injection in lookup", "severity": "critical", "category": "security",
+        "path": "./app.py", "line_start": 10, "line_end": 10,     # cited one line off: corrected to 9
+        "quote": 'db.execute("SELECT * FROM users WHERE id = " + user_id)',
+        "evidence": "user_id is concatenated into SQL; '1 OR 1=1' returns every user across orgs.",
+        "fix": "use a bound parameter and filter by org_id", "confidence": "high"}
+INVENTED = {"id": "C1", "title": "Divide by zero", "severity": "medium", "category": "correctness",
+            "path": "app.py", "line_start": 5, "quote": "return s // discount_rate",
+            "evidence": "discount_rate may be 0", "fix": "guard"}
+ESCAPE = {"id": "C2", "title": "Reads passwd", "severity": "low", "category": "security",
+          "path": "../../../../etc/passwd", "line_start": 1, "quote": "root", "evidence": "x", "fix": "y"}
+
+
+class FindingsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name).resolve()
+        (self.repo / "app.py").write_text(APP_V2)
+        (self.repo / ".github").mkdir()
+        (self.repo / ".github" / "ci.yml").write_text("on: push\n")
+
+    def test_extract_prefers_the_last_fenced_block_and_tolerates_prose(self):
+        text = "```json\n{\"a\": 1}\n```\nthen\n```json\n{\"b\": 2}\n```"
+        self.assertEqual(F.extract_json(text), {"b": 2})
+        self.assertEqual(F.extract_json('prefix {"c": 3} suffix'), {"c": 3})
+        self.assertIsNone(F.extract_json("no json"))
+
+    def test_normalize_fixes_aliases_and_path_with_lines(self):
+        f, why = F.normalize_finding({"file": "a/b.py:12-14", "severity": "Major", "category": "bogus",
+                                      "description": "it breaks"}, "codex", 1)
+        self.assertIsNone(why)
+        self.assertEqual((f["path"], f["line_start"], f["line_end"], f["severity"], f["category"]),
+                         ("a/b.py", 12, 14, "high", "other"))
+        self.assertEqual(F.normalize_finding({"severity": "high"}, "codex", 2), (None, "missing path or evidence"))
+
+    def test_anchor_states(self):
+        cases = [(dict(OFF_BY_ONE), "anchored", 3), (dict(SQLI), "anchored", 9),
+                 ({**OFF_BY_ONE, "line_start": 40, "line_end": 40}, "moved", 3),
+                 (dict(INVENTED), "unanchored", None), (dict(ESCAPE), "outside_repo", None),
+                 ({**OFF_BY_ONE, "path": "nope.py"}, "missing_file", None),
+                 ({**OFF_BY_ONE, "quote": "", "line_start": 4, "line_end": 4}, "unverified", 4),
+                 ({**OFF_BY_ONE, "quote": "", "line_start": 400, "line_end": 400}, "bad_lines", None),
+                 ({**OFF_BY_ONE, "quote": "  3: for i in range(1, len(items)):"}, "anchored", 3)]
+        for raw, state, line in cases:
+            with self.subTest(state=state, quote=raw.get("quote")):
+                f, _ = F.normalize_finding(raw, "codex", 1)
+                F.anchor(f, self.repo)
+                self.assertEqual(f["anchor"], state)
+                if line:
+                    self.assertEqual(f["line_start"], line)
+
+    def test_dot_folders_survive_path_cleanup(self):
+        self.assertEqual(F.safe_path(self.repo, "./.github/ci.yml"), self.repo / ".github" / "ci.yml")
+        self.assertIsNone(F.safe_path(self.repo, "/etc/passwd"))
+        self.assertIsNone(F.safe_path(self.repo, "."))
+
+    @unittest.skipIf(os.name == "nt", "symlinks")
+    def test_a_symlink_out_of_the_repo_is_never_read(self):
+        outside = Path(self.tmp.name).parent / "rt-outside-secret.txt"
+        outside.write_text("TOP SECRET\n")
+        self.addCleanup(outside.unlink)
+        (self.repo / "link.txt").symlink_to(outside)
+        f, _ = F.normalize_finding({"path": "link.txt", "quote": "TOP SECRET", "evidence": "x"}, "codex", 1)
+        self.assertEqual(F.anchor(f, self.repo)["anchor"], "outside_repo")
+
+    def test_cluster_merges_the_same_defect_across_models_only(self):
+        found = []
+        for raw, seat in ((OFF_BY_ONE, "codex"), (OFF_BY_ONE_2, "gemini"), (SQLI, "gemini")):
+            f, _ = F.normalize_finding(raw, seat, 1)
+            found.append(F.anchor(f, self.repo))
+        issues = F.order([F.score(i, 3) for i in F.cluster(found)])
+        self.assertEqual(len(issues), 2)
+        sqli, loop = issues
+        self.assertEqual((sqli["severity"], sqli["found_by"], sqli["confidence"]), ("critical", ["gemini"], "medium"))
+        self.assertEqual((loop["found_by"], loop["confidence"], loop["agreement"]), (["codex", "gemini"], "high", "2/3"))
+        self.assertEqual([i["id"] for i in issues], ["RT-001", "RT-002"])
+
+    def test_scores_from_cross_examination(self):
+        base = {"found_by": ["codex"], "anchor": "anchored", "severity": "high", "path": "a", "line_start": 1}
+        self.assertEqual(F.score({**base, "cross_exam": {"verdict": "confirmed"}}, 3)["confidence"], "high")
+        self.assertEqual(F.score({**base, "cross_exam": {"verdict": "refuted"}}, 3)["confidence"], "disputed")
+        self.assertEqual(F.score({**base, "cross_exam": {"verdict": "uncertain"}}, 3)["confidence"], "low")
+        self.assertEqual(F.score({**base, "anchor": "unverified"}, 3)["confidence"], "low")
+
+    def test_cross_exam_parse_maps_synonyms(self):
+        text = '```json\n{"verdicts": [{"id": "X1", "verdict": "confirm", "reason": "line 3"}, ' \
+               '{"id": "X2", "verdict": "maybe"}, {"verdict": "refuted"}]}\n```'
+        self.assertEqual(F.parse_cross_exam(text), {"X1": {"verdict": "confirmed", "reason": "line 3"},
+                                                    "X2": {"verdict": "uncertain", "reason": ""}})
+
+
+class TableTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="rt table ")
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name).resolve()
+        self.repo, self.home, self.log = base / "repo", base / "home", base / "calls.jsonl"
+        self.repo.mkdir()
+        self.home.mkdir()
+        git = lambda *a: subprocess.run(["git", *a], cwd=self.repo, check=True, capture_output=True)
+        git("init", "-q")
+        git("config", "user.email", "t@example.com")
+        git("config", "user.name", "t")
+        (self.repo / "app.py").write_text(APP_V1)
+        git("add", ".")
+        git("commit", "-qm", "v1")
+        (self.repo / "app.py").write_text(APP_V2)
+        (self.repo / "notes.md").write_text("new file\n")
+        fake = base / "fake.py"
+        fake.write_text(FAKE)
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(os.environ, {
+            "ROUNDTABLE_HOME": str(self.home), "FAKE_LOG": str(self.log),
+            "CODEX_HOME": str(base / "codex"), "CLAUDE_CONFIG_DIR": str(base / "claude"),
+            "FAKE_ANSWER_CODEX": review_json([OFF_BY_ONE]),
+            "FAKE_ANSWER_GEMINI": review_json([OFF_BY_ONE_2, SQLI]),
+            "FAKE_ANSWER_CLAUDE": review_json([INVENTED, ESCAPE]),
+            "FAKE_CROSS_CODEX": '```json\n{"verdicts": [{"id": "X1", "verdict": "confirmed", "reason": "line 10 concatenates"}]}\n```',
+            "FAKE_CROSS_CLAUDE": '```json\n{"verdicts": [{"id": "X1", "verdict": "confirmed", "reason": "line 10 concatenates"}]}\n```',
+        }))
+        for key in ("ROUNDTABLE_GUEST", "COUNCIL_GUEST"):
+            os.environ.pop(key, None)
+        stack.enter_context(patch.object(table.plan_runner, "cli_prefix", return_value=[sys.executable, str(fake)]))
+        stack.enter_context(patch.object(table.ask, "gemini_trusted_workspaces", return_value=[]))
+
+    def run_table(self, *extra):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = table.main(["review", "--host", "claude", "--repo", str(self.repo),
+                               "--seats", "codex,gemini,claude", "--base", "HEAD", *extra])
+        return code, json.loads(out.getvalue())
+
+    def calls(self):
+        return [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def test_full_table(self):
+        code, out = self.run_table()
+        self.assertEqual(code, 0, out)
+        data = json.loads(Path(out["table"]).read_text())
+        issues = {i["title"]: i for i in data["issues"]}
+        self.assertEqual(len(issues), 2, list(issues))
+        loop = next(i for i in data["issues"] if i["category"] == "correctness")
+        sqli = next(i for i in data["issues"] if i["category"] == "security")
+        self.assertEqual(loop["found_by"], ["codex", "gemini"])
+        self.assertEqual(loop["confidence"], "high")
+        self.assertEqual(sqli["found_by"], ["gemini"])
+        self.assertEqual(sqli["cross_exam"]["verdict"], "confirmed")
+        self.assertIn(sqli["cross_exam"]["seat"], ("codex", "claude"))
+        self.assertEqual(sqli["confidence"], "high")
+        self.assertEqual(sqli["id"], "RT-001", "critical sorts first")
+        self.assertEqual(sorted(f["anchor"] for f in data["rejected"]), ["outside_repo", "unanchored"])
+        self.assertEqual(out["rejected_unanchored"], 2)
+        self.assertTrue(out["same_family"])
+        # Blind: no reviewer's brief holds another reviewer's answer; every review round is network-off.
+        first = [c for c in self.calls() if not c["cross"]]
+        self.assertEqual(sorted(c["seat"] for c in first), ["claude", "codex", "gemini"])
+        for c in first:
+            argv = " ".join(c["argv"])
+            self.assertNotIn("WebFetch", argv)
+            if c["seat"] == "codex":
+                self.assertIn('web_search="disabled"', c["argv"])
+        cross = [c for c in self.calls() if c["cross"]]
+        self.assertEqual(len(cross), 1)
+        self.assertNotEqual(cross[0]["seat"], "gemini", "the finder never verifies itself")
+        report = Path(out["report"]).read_text()
+        self.assertIn("SQL injection", report)
+        self.assertIn("Discarded findings", report)
+        if os.name != "nt":
+            self.assertEqual(Path(out["run"]).stat().st_mode & 0o777, 0o700)
+            self.assertEqual(Path(out["table"]).stat().st_mode & 0o777, 0o600)
+
+    def test_secret_in_scope_stops_the_table_before_any_call(self):
+        (self.repo / "config.py").write_text("KEY = 'AKIAQWERTYUIOPASDFGH'\n")
+        code, out = self.run_table()
+        self.assertEqual(code, 2)
+        self.assertIn("secret scan", out["error"])
+        self.assertNotIn("AKIAQWERTYUIOPASDFGH", out["error"])
+        self.assertEqual(self.calls(), [])
+        (self.repo / ".roundtableignore").write_text("config.py\n")
+        code, out = self.run_table()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("config.py", json.loads(Path(out["table"]).read_text())["scope"]["files"])
+
+    def test_one_reviewer_failing_does_not_sink_the_table(self):
+        with patch.dict(os.environ, {"FAKE_ANSWER_CLAUDE": "I could not produce JSON."}):
+            code, out = self.run_table("--no-cross-exam")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(out["failed_reviewers"]), 1)
+        self.assertIn("claude", out["failed_reviewers"][0])
+        self.assertFalse(any(c["cross"] for c in self.calls()))
+
+    def test_every_reviewer_failing_is_an_error(self):
+        with patch.dict(os.environ, {f"FAKE_ANSWER_{s}": "nothing" for s in ("CODEX", "GEMINI", "CLAUDE")}):
+            code, out = self.run_table()
+        self.assertEqual(code, 2)
+        self.assertIn("no reviewer returned a usable review", out["error"])
+
+    def test_large_scope_is_split_into_parts(self):
+        for n in range(5):
+            (self.repo / f"m{n}.py").write_text(f"x{n} = {n}\n" * 200)
+        code, out = self.run_table("--budget", "2000", "--no-cross-exam")
+        self.assertEqual(code, 0, out)
+        data = json.loads(Path(out["table"]).read_text())
+        self.assertGreater(data["parts"], 1)
+        self.assertEqual(len([c for c in self.calls()]), 3 * data["parts"])
+
+    def test_dispose_stats_and_publish(self):
+        code, out = self.run_table()
+        run = out["run"]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            table.main(["dispose", "--run", run, "--id", "RT-001", "--verdict", "accept"])
+            table.main(["dispose", "--run", run, "--id", "RT-002", "--verdict", "reject"])
+            table.main(["dispose", "--run", run, "--id", "RT-002", "--verdict", "accept"])   # changed mind
+            table.main(["stats"])
+        stats = json.loads(buf.getvalue().splitlines()[-1])["stats"]
+        self.assertEqual(stats["gemini"]["accepted"], 2)
+        self.assertEqual(stats["gemini"]["rejected"], 0)
+        self.assertEqual(stats["codex"]["accepted"], 1)
+        for target, name in (("markdown", "report.md"), ("sarif", "report.sarif"), ("json", "issues.json")):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                table.main(["publish", "--run", run, "--to", target])
+            self.assertTrue(json.loads(buf.getvalue())["ok"])
+            self.assertTrue((Path(run) / name).is_file())
+        sarif = json.loads((Path(run) / "report.sarif").read_text())
+        self.assertEqual(sarif["version"], "2.1.0")
+        self.assertEqual({r["level"] for r in sarif["runs"][0]["results"]}, {"error"})
+
+    def test_a_guest_cannot_convene_a_table(self):
+        with patch.dict(os.environ, {"ROUNDTABLE_GUEST": "1"}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(table.main(["stats"]), 2)
+
+
+class ConnectorTests(unittest.TestCase):
+    def setUp(self):
+        self.issue = {"id": "RT-001", "title": "SQL injection", "severity": "critical", "category": "security",
+                      "path": "app.py", "line_start": 10, "line_end": 10, "quote": "q", "evidence": "e", "fix": "f",
+                      "found_by": ["gemini"], "agreement": "1/3", "confidence": "high", "severity_spread": ["critical"],
+                      "anchor": "anchored"}
+        self.low = {**self.issue, "id": "RT-002", "severity": "low", "confidence": "low", "line_start": 99,
+                    "line_end": 99, "title": "nit"}
+        self.table = {"repo": "/r/app", "issues": [self.issue, self.low], "dispositions": {}, "seats": ["gemini"],
+                      "rejected": [], "reviews": [], "scope": {"kind": "diff", "files": ["app.py"]},
+                      "parts": 1, "elapsed_seconds": 1}
+
+    def args(self, **kw):
+        base = dict(min_confidence="medium", min_severity="low", ids=None, accepted_only=False, out=None,
+                    pr="12", github_repo="o/r", jira_project="XSPAN", jira_type="Bug", name=None, yes=False)
+        return type("A", (), {**base, **kw})()
+
+    def test_select_respects_confidence_ids_and_rejections(self):
+        self.assertEqual([i["id"] for i in connectors.select(self.table, self.args())], ["RT-001"])
+        self.assertEqual([i["id"] for i in connectors.select(self.table, self.args(min_confidence="low"))],
+                         ["RT-001", "RT-002"])
+        self.table["dispositions"]["RT-001"] = {"verdict": "reject"}
+        self.assertEqual(connectors.select(self.table, self.args()), [])
+
+    def test_github_comments_only_on_diff_lines(self):
+        patch_text = "@@ -1,3 +8,4 @@\n ctx\n+added\n-gone\n+added2\n ctx2"
+        self.assertEqual(connectors.commentable_lines(patch_text), {8, 9, 10, 11})
+        payload = connectors.github_payload(self.table, [self.issue, self.low], "abc",
+                                            [{"filename": "app.py", "patch": patch_text}])
+        self.assertEqual([c["line"] for c in payload["comments"]], [10])
+        self.assertIn("Outside the diff", payload["body"])
+        self.assertEqual(payload["event"], "COMMENT")
+
+    def test_github_dry_run_never_posts(self):
+        calls = []
+
+        def fake_gh(*args, stdin=None):
+            calls.append(args)
+            if args[-1].endswith("/files"):
+                return json.dumps([{"filename": "app.py", "patch": "@@ -1 +10 @@\n+x"}])
+            return json.dumps({"head": {"sha": "abc"}})
+        with patch.object(connectors, "gh", fake_gh):
+            out = connectors.publish_github(self.table, [self.issue], self.args())
+        self.assertTrue(out["dry_run"])
+        self.assertFalse(any("POST" in a for a in calls))
+
+    def test_jira_payload_and_validation(self):
+        out = connectors.publish_jira(self.table, [self.issue], self.args())
+        self.assertTrue(out["dry_run"])
+        fields = out["payloads"][0]["fields"]
+        self.assertEqual(fields["priority"]["name"], "Highest")
+        self.assertIn(f"rt-{connectors.fingerprint(self.issue)}", fields["labels"])
+        with self.assertRaises(connectors.ConnectorError):
+            connectors.publish_jira(self.table, [self.issue], self.args(jira_project='X" OR 1=1'))
+
+    def test_jira_send_needs_env_and_https(self):
+        with patch.dict(os.environ, {"JIRA_BASE_URL": "http://jira.local", "JIRA_EMAIL": "a", "JIRA_API_TOKEN": "b"}):
+            with self.assertRaises(connectors.ConnectorError):
+                connectors.publish_jira(self.table, [self.issue], self.args(yes=True))
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(connectors.ConnectorError):
+                connectors.publish_jira(self.table, [self.issue], self.args(yes=True))
+
+    def test_webhook_and_command_connectors(self):
+        out = connectors.publish_webhook({"url_env": "HOOK", "format": "slack"}, self.table, [self.issue], self.args())
+        self.assertTrue(out["dry_run"])
+        self.assertIn("SQL injection", out["body"]["text"])
+        with tempfile.TemporaryDirectory() as tmp:
+            sink = Path(tmp) / "got.json"
+            script = Path(tmp) / "sink.py"
+            script.write_text(f"import sys; open({str(sink)!r}, 'w').write(sys.stdin.read())")
+            conf = {"type": "command", "argv": [sys.executable, str(script)]}
+            out = connectors.publish_command(conf, self.table, [self.issue], self.args(yes=True))
+            self.assertTrue(out["ok"])
+            self.assertEqual(json.loads(sink.read_text())["issues"][0]["id"], "RT-001")
+        with self.assertRaises(connectors.ConnectorError):
+            connectors.publish_command({"argv": "rm -rf /"}, self.table, [], self.args(yes=True))
+
+    def test_unknown_target_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"ROUNDTABLE_HOME": tmp}):
+            out = connectors.publish("carrier-pigeon", self.table, Path(tmp), self.args())
+        self.assertFalse(out["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

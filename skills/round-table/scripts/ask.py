@@ -1003,8 +1003,7 @@ def check(a, parse):
     return {"ok": True, "summary": summary, **report}
 
 
-def main(argv=None):
-    global CONFIG
+def build_parser():
     ap = argparse.ArgumentParser(description="Send one brief to one outside agent (codex, gemini, claude).")
     ap.add_argument("seat", nargs="?", help="codex | gemini | claude (or an alias). Leave out when continuing a run folder.")
     ap.add_argument("--brief", help="file holding the whole message for this round")
@@ -1047,6 +1046,28 @@ def main(argv=None):
     ap.add_argument("--effort")
     ap.add_argument("--image", action="append", help="image to attach (codex only)")
     ap.add_argument("--timeout", type=int, help="seconds before the round is killed (default 1500; 180 for --check)")
+    return ap
+
+
+def run_round(argv, config=None):
+    """One round in-process, for Round Table's own pipeline (table.py). Returns the result dict
+    that main() would print; never prints and never raises a Fail."""
+    global CONFIG
+    if config is not None:
+        CONFIG = config
+    a = build_parser().parse_args(argv)
+    a.timeout = a.timeout or 1500
+    try:
+        return work(a)
+    except Fail as e:
+        return {"ok": False, "error": str(e)}
+    except Exception as e:                      # one reviewer's crash must not end the whole table
+        return {"ok": False, "error": f"runner error: {type(e).__name__}: {e}"}
+
+
+def main(argv=None):
+    global CONFIG
+    ap = build_parser()
     a = ap.parse_args(argv)
     CONFIG = load_config()
     if not (os.environ.get("ROUNDTABLE_GUEST") or os.environ.get("COUNCIL_GUEST")):
