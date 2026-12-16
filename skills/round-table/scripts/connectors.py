@@ -127,6 +127,18 @@ def markdown(table: dict) -> str:
     for r in table["reviews"]:
         if r.get("limitations"):
             out += ["", f"**{r['seat']} p{r['part']} limitations:** " + " / ".join(r["limitations"])]
+    if table.get("suppressed"):
+        out += ["", "## Set aside: matches something reviewed and rejected before", ""]
+        out += [f"- {i['title']} (`{where(i)}`, {', '.join(i['found_by'])}) — memory {i['suppressed_by']}: "
+                f"{i['suppressed_reason']}" for i in table["suppressed"]]
+        out += ["", "If one of these is real, remove that memory entry: `table.py memory remove --id <id>`."]
+    omitted = (table.get("context") or {}).get("omitted") or []
+    related = (table.get("context") or {}).get("related") or []
+    if related or omitted:
+        out += ["", "## Context", "", f"Related files given to every reviewer: {len(related)}."]
+        if omitted:
+            out += ["Not reviewed (related, but over the context limit): " +
+                    ", ".join(f"`{o['path']}`" for o in omitted[:30])]
     if table["rejected"]:
         out += ["", "<details><summary>Discarded findings</summary>", ""]
         out += [f"- `{f['seat']}` {f['anchor']}: {f['title']} ({f['path']}:{f.get('line_start')})"

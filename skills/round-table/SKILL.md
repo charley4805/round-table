@@ -59,6 +59,7 @@ Start at the lowest level that does the job. Each level can turn into the next i
 | **Back and forth** | "push back on its second point", "go back and forth until you agree", "have Codex tear this plan apart" | More rounds in the same conversation, up to a cap. See [levels/back-and-forth.md](levels/back-and-forth.md). | Sign-off at the end if it leads to code |
 | **Hand-off** | "have Codex build this", "have Gemini build the scene while you do the app" | The guest makes things in a folder of its own and you check the result before anything goes into the project. See [levels/hand-off.md](levels/hand-off.md). | Before a guest may write into the project itself, and before its work is put into the project |
 | **Table** | "round table this PR", "convene the table", "have every model review this", "find the issues in this change" | Every working family reviews the same change blind and in parallel; findings are anchored to the code, merged, cross-examined and reported. See [levels/table.md](levels/table.md). | Nothing until something leaves the machine (PR comments, tickets) |
+| **Scenarios** | "come up with test cases for this", "what could break this", "edge cases for this PR" | Every family invents test scenarios blind; duplicates merge, ones the suite already covers are set aside, the rest come back in the team's format with Gherkin and test skeletons. See [levels/table.md](levels/table.md#scenarios-the-test-case-agent). | Before any generated test is run on this machine |
 | **Loop** | "/round-table loop", "round-table this feature" | Recon, questions for the user, a locked plan, review by a guest, an optional build, a check by a family that did not build it. See [levels/loop.md](levels/loop.md). | Four points, listed in that file |
 
 Typed forms are few on purpose: `/round-table` alone means "recommend who to bring in and at what level" and waits for a yes; `/round-table <seat>` is an Ask of that seat; `/round-table loop` starts the Loop; `rounds=N` sets a cap. Everything else is plain words.
@@ -181,6 +182,7 @@ Guests still do not see each other's answers unless you put them in a brief, and
 ## Files in this skill
 
 - `scripts/table.py`: the Table (multi-model review), with `findings.py` (parse, anchor, cluster, score) and `connectors.py` (Markdown, SARIF, JSON, GitHub, Jira, webhook, command).
+- `scripts/context.py` (context controller), `scripts/memory.py` (memory agent) and `scripts/scenarios.py` (test-case agent), all used by `table.py`.
 - `scripts/secure.py`: private storage, retention, signed notes, the secret scan and `.roundtableignore`.
 - `scripts/ask.py` and `scripts/runner.py`: the free-form and plan-bound runners. Standard library only, Python 3.10+.
 - `scripts/watch.py`, `scripts/challenge.py` and `scripts/watch/` provide the local viewer. Only a confirmed challenge invokes a reviewer through `ask.py`.

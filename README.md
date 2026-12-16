@@ -42,7 +42,13 @@ plan       scan; stop on hit read-only, no net
 
 Confidence: **high** = found by two or more families, or confirmed on cross-exam. **medium** = one family, anchored, uncontested. **low** = weak anchor or unsure cross-exam. **disputed** = refuted (shown, never hidden).
 
-Record your calls with `table.py dispose` and Round Table keeps per-model, per-category precision (`table.py stats`), so you can see which families are reliable for security versus performance findings.
+Three agents support the table:
+
+- **Context controller** picks what every reviewer reads beyond the diff: callers of the changed symbols and code on the same risky surface (auth, tenancy, data writes), ordered by risk and within budget, from a repo map cached by file content. Everything left out is listed as *not reviewed*.
+- **Memory agent** learns from your `dispose` decisions only: rejected patterns are set aside next time, families are told about their blind spots, and conventions and lessons go into every brief as notes. Each entry is checked against precision and suspended if it makes results worse. The models are not retrained; their briefs improve.
+- **Test-case agent** (`table.py scenarios`) has every family invent unusual test scenarios blind, merges duplicates, drops what the suite already covers, and writes the rest as Scenario → Preconditions → Steps/Input → Expected Result, Gherkin and test skeletons. With `--run-tests --yes` it runs them in a stripped scratch copy; failures become leads.
+
+`table.py stats` shows per-model, per-category precision, so you can see which families are reliable for which kinds of issue.
 
 ## Security model
 
@@ -109,6 +115,7 @@ The host agent can also use its own connectors (for example an Atlassian or GitH
 | `skills/round-table/scripts/table.py` | The table pipeline, dispositions, stats, publish |
 | `skills/round-table/scripts/findings.py` | Parse, anchor, cluster, score |
 | `skills/round-table/scripts/connectors.py` | Markdown, SARIF, JSON, GitHub, Jira, webhook, command |
+| `skills/round-table/scripts/context.py`, `memory.py`, `scenarios.py` | Context controller, memory agent, test-case agent |
 | `skills/round-table/scripts/secure.py` | Private storage, retention, signed notes, secret scan, ignore rules |
 | `skills/round-table/scripts/ask.py`, `runner.py` | Free-form and plan-bound runners (from Council, hardened) |
 | `skills/round-table/scripts/watch.py`, `challenge.py`, `watch/` | Round Table Live viewer |

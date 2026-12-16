@@ -44,7 +44,7 @@ def validate(root=ROOT):
     if marketplace["plugins"][0]["name"] != "round-table":
         errors.append("Claude marketplace plugin name mismatch")
     for script in ("runner.py", "ask.py", "watch.py", "challenge.py", "table.py", "findings.py", "connectors.py",
-                   "secure.py"):
+                   "secure.py", "context.py", "memory.py", "scenarios.py"):
         script = "skills/round-table/scripts/" + script
         if not (root / script).is_file():
             errors.append(f"Missing script: {script}")

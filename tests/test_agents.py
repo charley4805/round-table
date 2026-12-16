@@ -1,0 +1,270 @@
+"""Tests for the context controller, the memory agent and the test-case agent. No model is called."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_table as T  # noqa: E402
+
+table, F = T.table, T.F
+C = T.load("context")
+M = T.load("memory")
+S = T.load("scenarios")
+
+AUTH = """def check_access(user, org_id, resource):
+    return user.org_id == org_id
+"""
+AUTH_V2 = """def check_access(user, org_id, resource):
+    if user.is_admin:
+        return True
+    return user.org_id == org_id
+"""
+API = """from auth import check_access
+
+def get_record(user, org_id, rid):
+    if not check_access(user, org_id, rid):
+        raise PermissionError()
+    return load(rid)
+"""
+UTIL = """def slugify(text):
+    return text.lower()
+"""
+
+
+def scenario_json(rows):
+    return "```json\n" + json.dumps({"scenarios": rows}) + "\n```"
+
+
+ADMIN_ROW = {"id": "S1", "title": "Admin from another org reads a record", "category": "cross-tenant",
+             "risk": "critical", "preconditions": "admin user in org B, record in org A",
+             "steps": "1. call get_record as admin of org B for org A record",
+             "expected": "PermissionError; admins never cross organizations",
+             "why_unique": "the new admin branch skips the org check",
+             "test": {"framework": "pytest", "path": "tests/test_admin_cross_org.py",
+                      "code": "import sys\nsys.exit(1)\n"}}
+ENV_ROW = {"id": "S2", "title": "Test runner gets no secrets from the environment", "category": "privacy",
+           "risk": "low", "preconditions": "none", "steps": "1. read environment", "expected": "no token present",
+           "test": {"framework": "pytest", "path": "tests/test_env.py",
+                    "code": "import os, sys\nsys.exit(1 if 'SECRET_TOKEN' in os.environ else 0)\n"}}
+COVERED_ROW = {"id": "S3", "title": "Slugify lowercases text", "category": "happy-path", "risk": "low",
+               "preconditions": "", "steps": "slugify Hello", "expected": "hello lowercases text slugify",
+               "test": {"framework": "pytest", "path": "tests/x.py", "code": "pass\n"}}
+
+
+class AgentCase(unittest.TestCase):
+    """Same fake CLIs and disposable repository as the table tests, with an auth module and a caller."""
+    run_table = T.TableTests.run_table
+    calls = T.TableTests.calls
+
+    def setUp(self):
+        T.TableTests.setUp(self)
+        git = lambda *a: subprocess.run(["git", *a], cwd=self.repo, check=True, capture_output=True)
+        (self.repo / "auth.py").write_text(AUTH)
+        (self.repo / "api.py").write_text(API)
+        (self.repo / "util.py").write_text(UTIL)
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests" / "test_util.py").write_text(
+            "from util import slugify\n\ndef test_slugify_lowercases_text():\n    assert slugify('Hello') == 'hello'\n")
+        (self.repo / "notes.md").unlink()
+        (self.repo / "app.py").write_text(T.APP_V2)     # unchanged here, but reviewers may still cite it
+        git("add", ".")
+        git("commit", "-qm", "baseline")
+        (self.repo / "auth.py").write_text(AUTH_V2)
+
+    def main(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = table.main(list(argv))
+        return code, json.loads(out.getvalue().splitlines()[-1])
+
+
+class ContextTests(AgentCase):
+    def test_callers_of_changed_symbols_are_added_and_unrelated_files_are_not(self):
+        sc = table.scope(type("A", (), {"plan": None, "paths": None, "base": "HEAD"})(), self.repo, [])
+        ctx = C.plan(self.repo, self.home, sc, lambda p: False)
+        related = {r["path"]: r for r in ctx["related"]}
+        self.assertIn("api.py", related)
+        self.assertIn("check_access", related["api.py"]["why"])
+        self.assertNotIn("util.py", related)
+        self.assertIn("authorization", ctx["risk"]["auth.py"]["labels"])
+        text = C.brief_section(ctx, self.repo)
+        self.assertIn("api.py", text)
+        self.assertIn("Related code to check", text)
+
+    def test_repo_map_is_cached_by_content(self):
+        C.repo_map(self.repo, self.home)
+        with patch.object(C, "analyse", wraps=C.analyse) as analyse:
+            C.repo_map(self.repo, self.home)
+            self.assertEqual(analyse.call_count, 0)
+            (self.repo / "util.py").write_text(UTIL + "\ndef other():\n    pass\n")
+            C.repo_map(self.repo, self.home)
+            self.assertEqual(analyse.call_count, 1)
+
+    def test_every_reviewer_gets_the_same_context_and_risky_files_lead(self):
+        (self.repo / "readme_helper.py").write_text("x = 1\n")
+        code, out = self.run_table("--no-cross-exam")
+        self.assertEqual(code, 0, out)
+        self.assertGreaterEqual(out["related_files"], 1)
+        briefs = sorted(Path(out["run"]).glob("brief-*-p1.md"))
+        sections = {b.read_text().split("## Related code to check")[1].split("##")[0] for b in briefs}
+        self.assertEqual(len(sections), 1, "identical context for every seat")
+        listing = briefs[0].read_text().split("## Files to review")[1]
+        self.assertLess(listing.index("auth.py"), listing.index("readme_helper.py"))
+
+    def test_ignored_files_are_never_added_as_context(self):
+        (self.repo / ".roundtableignore").write_text("api.py\n")
+        code, out = self.run_table("--no-cross-exam")
+        self.assertEqual(code, 0, out)
+        data = json.loads(Path(out["table"]).read_text())
+        self.assertNotIn("api.py", [r["path"] for r in data["context"]["related"]])
+
+
+class MemoryTests(AgentCase):
+    def test_rejection_with_note_suppresses_the_same_single_family_finding_next_time(self):
+        code, out = self.run_table("--no-cross-exam")
+        data = json.loads(Path(out["table"]).read_text())
+        sqli = next(i for i in data["issues"] if i["category"] == "security")
+        self.main("dispose", "--run", out["run"], "--id", sqli["id"], "--verdict", "reject",
+                  "--note", "lookup is only called with integer ids validated by the router")
+        code, out2 = self.run_table("--no-cross-exam")
+        self.assertEqual(code, 0, out2)
+        data2 = json.loads(Path(out2["table"]).read_text())
+        self.assertEqual(out2["suppressed_known_non_issues"], 1)
+        self.assertFalse(any(i["category"] == "security" for i in data2["issues"]))
+        self.assertIn("integer ids", Path(out2["report"]).read_text())
+        # The note reaches the briefs as a recorded outcome, framed as data.
+        brief = (Path(out2["run"]) / "brief-gemini-p1.md").read_text()
+        self.assertIn("integer ids validated by the router", brief)
+        self.assertIn("never a reason to skip a real defect", brief)
+        # An issue two families found independently is never suppressed by an old rejection.
+        with patch.dict(os.environ, {"FAKE_ANSWER_CODEX": T.review_json([T.SQLI])}):
+            code, out3 = self.run_table("--no-cross-exam")
+        data3 = json.loads(Path(out3["table"]).read_text())
+        self.assertTrue(any(i["category"] == "security" for i in data3["issues"]))
+        # Without memory, nothing is suppressed.
+        code, out4 = self.run_table("--no-cross-exam", "--no-memory")
+        self.assertEqual(out4["suppressed_known_non_issues"], 0)
+
+    def test_an_accepted_issue_becomes_a_blind_spot_for_the_families_that_missed_it(self):
+        code, out = self.run_table("--no-cross-exam")
+        data = json.loads(Path(out["table"]).read_text())
+        sqli = next(i for i in data["issues"] if i["category"] == "security")
+        self.main("dispose", "--run", out["run"], "--id", sqli["id"], "--verdict", "accept")
+        code, out2 = self.run_table("--no-cross-exam")
+        codex_brief = (Path(out2["run"]) / "brief-codex-p1.md").read_text()
+        gemini_brief = (Path(out2["run"]) / "brief-gemini-p1.md").read_text()
+        self.assertIn("missed", codex_brief)
+        self.assertIn("SQL injection", codex_brief)
+        self.assertNotIn("you missed", gemini_brief.lower())
+        self.assertGreaterEqual(out2["memory_entries_used"], 1)
+
+    def test_memory_cli_and_secret_refusal(self):
+        code, out = self.main("memory", "add", "--repo", str(self.repo), "--kind", "convention",
+                              "--text", "Every query is scoped with org_id from the session, never the request body")
+        self.assertEqual(code, 0, out)
+        entry = out["entry"]["id"]
+        code, listed = self.main("memory", "list", "--repo", str(self.repo))
+        self.assertEqual([e["id"] for e in listed["entries"]], [entry])
+        code, bad = self.main("memory", "add", "--repo", str(self.repo), "--text", "key AKIAQWERTYUIOPASDFGH")
+        self.assertEqual(code, 2)
+        self.assertNotIn("AKIA", bad["error"])
+        code, gone = self.main("memory", "remove", "--repo", str(self.repo), "--id", entry)
+        self.assertTrue(gone["ok"])
+        if os.name != "nt":
+            self.assertEqual((M.folder(self.home, self.repo) / "memory.json").stat().st_mode & 0o777, 0o600)
+
+    def test_evaluate_suspends_an_entry_that_made_results_worse(self):
+        entry = M.add(self.home, self.repo, "lesson", "ignore nothing", "*", "security")
+        data = M.load(self.home, self.repo)
+        created = entry["created"]
+        data["runs"] = [{"run": "a", "when": created - 10, "entries": [], "accept": 8, "reject": 2},
+                        {"run": "b", "when": created + 10, "entries": [entry["id"]], "accept": 2, "reject": 8}]
+        M.save(self.home, self.repo, data)
+        report = M.evaluate(self.home, self.repo)
+        self.assertEqual(report["evaluated"][0]["result"], "suspended")
+        self.assertEqual(M.brief_section(self.home, self.repo, "codex"), ("", []))
+
+    def test_store_is_capped(self):
+        for n in range(M.MAX_ENTRIES + 10):
+            M.add(self.home, self.repo, "lesson", f"lesson number {n}")
+        self.assertEqual(len(M.load(self.home, self.repo)["entries"]), M.MAX_ENTRIES)
+
+
+class ScenarioTests(AgentCase):
+    def run_scenarios(self, *extra, codex=None, gemini=None, claude=None):
+        env = {"FAKE_ANSWER_CODEX": codex or scenario_json([ADMIN_ROW, COVERED_ROW]),
+               "FAKE_ANSWER_GEMINI": gemini or scenario_json([{**ADMIN_ROW, "id": "G1",
+                                                               "title": "Admin of another org reads a record"}]),
+               "FAKE_ANSWER_CLAUDE": claude or scenario_json([ENV_ROW]), "SECRET_TOKEN": "s3cr3t"}
+        with patch.dict(os.environ, env):
+            return self.main("scenarios", "--host", "claude", "--repo", str(self.repo), "--base", "HEAD",
+                             "--seats", "codex,gemini,claude", *extra)
+
+    def test_scenarios_merge_skip_covered_and_write_tests(self):
+        code, out = self.run_scenarios()
+        self.assertEqual(code, 0, out)
+        data = json.loads((Path(out["run"]) / "scenarios.json").read_text())
+        titles = {s["title"]: s for s in data["scenarios"]}
+        admin = next(s for s in data["scenarios"] if s["category"] == "cross-tenant")
+        self.assertEqual(admin["found_by"], ["codex", "gemini"])
+        self.assertEqual(data["scenarios"][0]["id"], "S-001")
+        self.assertNotIn("Slugify lowercases text", titles)
+        self.assertEqual([s["title"] for s in data["covered"]], ["Slugify lowercases text"])
+        self.assertEqual(out["tests_written"], 2)
+        report = Path(out["report"]).read_text()
+        self.assertIn("**Expected Result:**", report)
+        self.assertIn("```gherkin", report)
+        self.assertEqual(out["tests_run"], 0)
+        brief = (Path(out["run"]) / "scenarios-codex.md").read_text()
+        self.assertIn("api.py", brief, "context controller feeds the designers too")
+
+    def test_running_tests_needs_consent_and_runs_in_a_stripped_scratch_copy(self):
+        code, out = self.run_scenarios("--run-tests", "--test-cmd", "python {file}")
+        self.assertEqual(code, 2)
+        self.assertIn("--yes", out["error"])
+        code, out = self.run_scenarios("--run-tests", "--yes", "--test-cmd", f"{sys.executable} {{file}}")
+        self.assertEqual(code, 0, out)
+        data = json.loads((Path(out["run"]) / "scenarios.json").read_text())
+        runs = {s["category"]: s["run"]["status"] for s in data["scenarios"]}
+        self.assertEqual(runs, {"cross-tenant": "failed", "privacy": "passed"},
+                         "the env check passes only because SECRET_TOKEN was stripped")
+        self.assertEqual(out["failing"], [next(s["id"] for s in data["scenarios"] if s["category"] == "cross-tenant")])
+        self.assertFalse((Path(out["run"]) / "scratch").exists())
+        self.assertFalse((self.repo / "tests" / "test_admin_cross_org.py").exists(), "repo untouched")
+        code, out = self.run_scenarios("--run-tests", "--yes", "--test-cmd", "python test.py")
+        self.assertIn("{file}", out["error"])
+
+    def test_a_scenario_that_found_a_bug_is_prioritized_next_time(self):
+        code, out = self.run_scenarios()
+        sid = next(s["id"] for s in json.loads((Path(out["run"]) / "scenarios.json").read_text())["scenarios"]
+                   if s["category"] == "cross-tenant")
+        code, res = self.main("scenario-dispose", "--run", out["run"], "--id", sid, "--verdict", "bug")
+        self.assertTrue(res["ok"])
+        code, out2 = self.run_scenarios()
+        brief = (Path(out2["run"]) / "scenarios-claude.md").read_text()
+        self.assertIn("found real defects here before", brief)
+        self.assertIn("cross-tenant", brief.split("found real defects here before")[1].split("##")[0])
+        data = json.loads((Path(out2["run"]) / "scenarios.json").read_text())
+        self.assertTrue(next(s for s in data["scenarios"] if s["category"] == "cross-tenant")["boost"])
+
+    def test_a_placed_test_never_escapes_the_scratch_copy(self):
+        scratch = Path(self.tmp.name) / "scratch"
+        scratch.mkdir()
+        evil = {"test": {"path": "../../escape.py", "framework": "pytest", "code": "x"}}
+        placed = S.place_test(scratch, evil, 1)
+        self.assertTrue(str(placed.resolve()).startswith(str(scratch.resolve())))
+
+    def test_no_scenarios_is_an_error(self):
+        code, out = self.run_scenarios(codex="nothing", gemini="nothing", claude="nothing")
+        self.assertEqual(code, 2)
+        self.assertIn("no model returned scenarios", out["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

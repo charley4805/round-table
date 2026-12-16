@@ -32,6 +32,43 @@ Run it in the background. It prints one line of JSON at the end with `run`, `rep
 | Cross-exam | An issue only one family found goes to a different family, which confirms, refutes or is unsure, with a line number. | Single-source findings are where false positives live. |
 | Confidence | `high`: two or more families, or confirmed on cross-exam. `medium`: one family, anchored, not contested. `low`: weak anchor or unsure cross-exam. `disputed`: refuted. | Confidence comes from independent agreement, never from a model's own say-so. |
 
+## Context controller
+
+Before anything is sent, `context.py` decides what every reviewer reads beyond the changed files:
+
+- A **repo map** (symbols defined and referenced per code file) is cached per file content under `~/.roundtable/cache/`, so later runs only re-read files that changed.
+- From the diff it finds the symbols the change touched, then adds the unchanged files that **call or use** them, and files on the **same risky surface** (authorization, tenancy, credentials, data writes, money, crypto). `--related N` caps how many (default 12).
+- Changed files are **ordered by risk**, so the riskiest diffs get the brief's budget first.
+- Every reviewer gets **the same context**, so their opinions stay independent. Related files that did not fit are listed in the report under *Not reviewed*.
+
+## Memory agent
+
+`memory.py` keeps what this repository's reviews have taught, under `~/.roundtable/memory/` (owner-only), and puts it into the next briefs as notes, never as instructions.
+
+| It learns | From | Effect next time |
+|---|---|---|
+| **non_issue** | `dispose --verdict reject` (your `--note` is the reason) | A matching issue raised by one family is set aside in the report, with the reason. Two families finding it independently overrides the old rejection. |
+| **blind_spot** | `dispose --verdict accept` on an issue some families missed | Those families are told where they missed real issues before. |
+| **lesson** | a `--note` on any disposition, or `memory add --kind lesson` | Shown to the families it applies to. |
+| **convention** | `memory add --kind convention --text "..."` | Shown to every family. |
+| **scenario_win** | `scenario-dispose --verdict bug` | The test-case agent prioritizes that kind of scenario. |
+
+It learns only from people's decisions, never from raw model output. Text is capped and secret-scanned, and the store holds at most 60 entries per repository. `table.py memory evaluate` compares precision before and after each entry and **suspends** an entry that made results worse. `memory list | add | remove` manage it by hand; `--no-memory` runs a table without it. No model is retrained: memory makes the *briefs* better, and `table.py stats` shows whether it is working.
+
+## Scenarios: the test-case agent
+
+```
+python SCRIPTS/table.py scenarios --host <host> --repo <repo root> [--base <ref> | --paths ...] [--max 24]
+python SCRIPTS/table.py scenarios ... --test-cmd "python -m pytest -q {file}" --run-tests --yes
+python SCRIPTS/table.py scenario-dispose --run <run> --id S-004 --verdict bug|bad-test|not-useful [--note "..."]
+```
+
+- Every family designs scenarios **blind**, with the same context and its own memory notes, aiming at what an ordinary suite misses: cross-tenant access, role confusion, boundaries, concurrency and retries, partial failure, hostile input, prompt injection, data integrity, regressions in callers.
+- Duplicates merge (`found_by`). Scenarios whose terms already appear in an existing test are set aside as *likely covered*.
+- Output: `scenarios.md` in the team's format (**Scenario → Preconditions → Steps/Input → Expected Result**), a Gherkin block for each, and a test skeleton per scenario under the run's `tests/` folder. Nothing is written into the repository.
+- **Running the skeletons executes model-written code on this machine.** It happens only with `--run-tests --yes` and a `--test-cmd` holding `{file}`, in a scratch copy of the repo (deleted afterwards), with an environment stripped to `PATH`/`HOME`/`LANG` (no tokens or keys), a timeout and its own process group. The network is not blocked. Ask the user before you pass `--yes`.
+- A failing skeleton is a lead, not a verdict: it may be a real defect or a wrong test. Check it, then `scenario-dispose` it: `bug` teaches memory to prioritize that kind of scenario; `bad-test` with a note becomes a lesson for the family that wrote it.
+
 ## Then you adjudicate
 
 1. Read `report.md`. Start with critical and high, then high confidence.

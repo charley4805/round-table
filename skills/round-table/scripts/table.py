@@ -34,7 +34,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ask  # noqa: E402
+import context as C  # noqa: E402
 import findings as F  # noqa: E402
+import memory as M  # noqa: E402
 import runner as plan_runner  # noqa: E402
 import secure  # noqa: E402
 
@@ -144,7 +146,7 @@ def chunks(sc: dict, budget: int, per_chunk: int) -> list[list[str]]:
 # ---------------------------------------------------------------- briefs
 
 def review_brief(repo: Path, sc: dict, files: list[str], lens: str | None, part: tuple[int, int],
-                 context: str, budget: int) -> str:
+                 context: str, budget: int, ctx_text: str = "", mem_text: str = "") -> str:
     what = {"plan": "a plan, before it is built", "paths": "these files", "diff": "a code change"}[sc["kind"]]
     lines = [
         f"# Independent review: {what}",
@@ -163,6 +165,10 @@ def review_brief(repo: Path, sc: dict, files: list[str], lens: str | None, part:
               f"Review mainly for {LENSES[lens]}. Report anything else that is serious too." if lens else
               "Review for security and privacy, correctness and data integrity, reliability, and performance, "
               "scaling and cost. Trace callers and writers of shared state beyond the listed files where it matters."]
+    if ctx_text:
+        lines += ["", ctx_text]
+    if mem_text:
+        lines += ["", mem_text]
     lines += ["", "## Files to review (open each by its full path)"]
     lines += [f"- {(repo / f).as_posix()}" for f in files]
     if sc.get("deleted"):
@@ -319,7 +325,12 @@ def review(args) -> dict:
                 deny.append(str(match))
 
     seats = choose_seats(args, config)
-    run_root = secure.private_dir(Path(args.out).resolve() if args.out else plan_runner.rt_home() / "tables" /
+    home = plan_runner.rt_home()
+    # Context controller: riskiest changed files first, plus callers and shared risky surface.
+    ctx = C.plan(repo, home, sc, lambda p: secure.ignored(p, ignore), max_related=args.related)
+    sc["files"] = ctx["order"]
+    ctx_text = C.brief_section(ctx, repo)
+    run_root = secure.private_dir(Path(args.out).resolve() if args.out else home / "tables" /
                                   now_id(repo.name))
     if run_root == repo or repo in run_root.parents:
         raise TableError("keep the table's records outside the repository")
@@ -328,14 +339,18 @@ def review(args) -> dict:
     started = time.time()
 
     # 3. Fan-out: every seat, every chunk, blind and in parallel.
-    jobs, plan = [], []
+    jobs, plan, memory_used = [], [], []
+    mem = {}
+    for seat in seats:
+        mem[seat], ids = M.brief_section(home, repo, seat) if args.memory else ("", [])
+        memory_used += ids
     for c, files in enumerate(groups, 1):
         for s, seat in enumerate(seats):
             lens = list(LENSES)[(s + c - 1) % len(LENSES)] if args.lens == "rotate" else \
                 (args.lens if args.lens in LENSES else None)
             brief = run_root / f"brief-{seat}-p{c}.md"
-            brief.write_text(review_brief(repo, sc, files, lens, (c, len(groups)), context, args.budget),
-                             encoding="utf-8")
+            brief.write_text(review_brief(repo, sc, files, lens, (c, len(groups)), context, args.budget,
+                                          ctx_text, mem[seat]), encoding="utf-8")
             folder = run_root / f"{seat}-p{c}"
             argv = round_args(seat, brief, repo, folder, args, deny)
             key = (seat, c)
@@ -371,6 +386,10 @@ def review(args) -> dict:
     # 5. Cluster across models.
     issues = F.cluster(all_findings)
     reviewers = len({r["seat"] for r in working})
+    # Memory: a single-family issue matching something already reviewed and rejected is set aside.
+    suppressed = []
+    if args.memory:
+        issues, suppressed = M.suppress(home, repo, issues)
 
     # 6. Cross-examine what only one family found.
     exams = []
@@ -418,10 +437,14 @@ def review(args) -> dict:
         "host": args.host, "seats": seats, "lens": args.lens, "parts": len(groups),
         "elapsed_seconds": round(time.time() - started, 1),
         "reviews": reviews, "cross_exams": exams, "issues": issues, "rejected": rejected,
+        "suppressed": suppressed, "context": {k: ctx[k] for k in ("related", "omitted", "risk")},
+        "memory_used": sorted(set(memory_used)),
         "secret_scan": {"hits": len(hits), "overridden": bool(hits and args.allow_secrets)},
         "ignored_patterns": ignore, "dispositions": {},
     }
     secure.private_write(run_root / "table.json", secure.dumps(table))
+    if args.memory:
+        M.note_run(home, repo, str(run_root), sorted(set(memory_used)))
     import connectors     # noqa: E402  (kept local: connectors import table for the report shape)
     report = connectors.markdown(table)
     secure.private_write(run_root / "report.md", report)
@@ -432,7 +455,8 @@ def review(args) -> dict:
             "table": str(run_root / "table.json"), "issues": len(issues), "by_severity": counts,
             "high_confidence": sum(1 for i in issues if i["confidence"] == "high"),
             "disputed": sum(1 for i in issues if i["confidence"] == "disputed"),
-            "rejected_unanchored": len(rejected), "seats": seats,
+            "rejected_unanchored": len(rejected), "suppressed_known_non_issues": len(suppressed),
+            "related_files": len(ctx["related"]), "memory_entries_used": len(set(memory_used)), "seats": seats,
             "failed_reviewers": [f"{r['seat']} p{r['part']}: {r.get('error') or r.get('parse_error')}"
                                  for r in reviews if r not in working],
             "same_family": args.host in seats, "room_summary": str(summary_file), "user_notes": notes or None}
@@ -462,6 +486,11 @@ def dispose(args) -> dict:
     data["dispositions"][args.id] = {"verdict": args.verdict, "note": (args.note or "")[:1000],
                                      "when": datetime.now().isoformat(timespec="seconds")}
     secure.private_write(folder / "table.json", secure.dumps(data))
+    repo = Path(data["repo"])
+    if not previous or previous["verdict"] != args.verdict:
+        M.learn(plan_runner.rt_home(), repo, issue, args.verdict, args.note or "", data["seats"], str(folder))
+    M.record_outcome(plan_runner.rt_home(), repo, str(folder), "*", issue["category"], args.verdict,
+                     previous["verdict"] if previous else None)
     stats = json.loads(stats_path().read_text(encoding="utf-8")) if stats_path().is_file() else {}
     for seat in issue["found_by"]:
         row = stats.setdefault(seat, {}).setdefault(issue["category"], {"accept": 0, "reject": 0})
@@ -483,6 +512,32 @@ def stats(_args) -> dict:
                          "by_category": {k: {**v, "precision": round(v["accept"] / max(1, v["accept"] + v["reject"]), 3)}
                                          for k, v in cats.items()}}
     return {"ok": True, "stats": summary}
+
+
+def memory_cmd(args) -> dict:
+    home, repo = plan_runner.rt_home(), Path(args.repo).resolve()
+    if args.action == "list":
+        data = M.load(home, repo)
+        return {"ok": True, "repo": str(repo), "version": data.get("version"), "entries": data["entries"]}
+    if args.action == "add":
+        if not args.text:
+            raise TableError("memory add needs --text")
+        seat = ask.ALIASES.get((args.seat or "*").lower(), "*")
+        return {"ok": True, "entry": M.add(home, repo, args.kind, args.text, seat, args.category or "*",
+                                           args.path or "", {"by": "host"})}
+    if args.action == "remove":
+        return {"ok": M.remove(home, repo, args.id or ""), "id": args.id}
+    return M.evaluate(home, repo)
+
+
+def scenarios_cmd(args) -> dict:
+    import scenarios  # noqa: E402
+    args.model_map = getattr(args, "model_map", {}) or {}
+    args.lens, args.plan = None, None
+    try:
+        return scenarios.run(args, sys.modules[__name__])
+    except scenarios.ScenarioError as e:
+        raise TableError(str(e))
 
 
 def publish(args) -> dict:
@@ -517,6 +572,42 @@ def build_parser():
     r.add_argument("--files-per-chunk", type=int, default=DEFAULT_FILES)
     r.add_argument("--timeout", type=int, default=900, help="seconds per reviewer")
     r.add_argument("--out", help="folder for this run's records (outside the repo)")
+    r.add_argument("--related", type=int, default=12, help="most related (unchanged) files the context adds")
+    r.add_argument("--no-memory", dest="memory", action="store_false",
+                   help="do not use or update this repository's review memory")
+    m = sub.add_parser("memory", help="list, add, remove or evaluate this repository's review memory")
+    m.add_argument("action", choices=("list", "add", "remove", "evaluate"))
+    m.add_argument("--repo", default=".")
+    m.add_argument("--kind", default="convention", choices=M.KINDS)
+    m.add_argument("--text")
+    m.add_argument("--seat", help="codex, gemini or claude (default: every seat)")
+    m.add_argument("--category")
+    m.add_argument("--path")
+    m.add_argument("--id")
+    t = sub.add_parser("scenarios", help="have every model design test scenarios for a change")
+    t.add_argument("--host", choices=plan_runner.PROVIDERS)
+    t.add_argument("--repo", default=".")
+    t.add_argument("--base")
+    t.add_argument("--paths", nargs="+")
+    t.add_argument("--context")
+    t.add_argument("--seats")
+    t.add_argument("--exclude-host", action="store_true")
+    t.add_argument("--room")
+    t.add_argument("--ignore", action="append", default=[])
+    t.add_argument("--allow-secrets", action="store_true")
+    t.add_argument("--budget", type=int, default=DEFAULT_BUDGET)
+    t.add_argument("--timeout", type=int, default=900)
+    t.add_argument("--max", type=int, default=24, help="most scenarios to keep")
+    t.add_argument("--out")
+    t.add_argument("--test-cmd", help='command to run one test, with {file}, e.g. "python -m pytest -q {file}"')
+    t.add_argument("--run-tests", action="store_true", help="run the skeletons in a scratch copy (needs --yes)")
+    t.add_argument("--test-timeout", type=int, default=120)
+    t.add_argument("--yes", action="store_true", help="confirm running model-written tests on this machine")
+    sd = sub.add_parser("scenario-dispose", help="record whether a scenario found a real bug")
+    sd.add_argument("--run", required=True)
+    sd.add_argument("--id", required=True)
+    sd.add_argument("--verdict", required=True, choices=("bug", "bad-test", "not-useful"))
+    sd.add_argument("--note")
     d = sub.add_parser("dispose", help="record accept/reject on an issue")
     d.add_argument("--run", required=True)
     d.add_argument("--id", required=True)
@@ -561,6 +652,17 @@ def main(argv=None) -> int:
             out = dispose(args)
         elif args.cmd == "stats":
             out = stats(args)
+        elif args.cmd == "memory":
+            out = memory_cmd(args)
+        elif args.cmd == "scenarios":
+            secure.maybe_purge(plan_runner.rt_home(), plan_runner.load_config())
+            out = scenarios_cmd(args)
+        elif args.cmd == "scenario-dispose":
+            import scenarios  # noqa: E402
+            try:
+                out = scenarios.dispose(args)
+            except scenarios.ScenarioError as e:
+                raise TableError(str(e))
         else:
             out = publish(args)
     except (TableError, plan_runner.RunError, OSError, ValueError) as exc:
