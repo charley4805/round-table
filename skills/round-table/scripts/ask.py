@@ -61,6 +61,7 @@ WINDOWS = os.name == "nt"
 # saved choices and the Codex MCP listing. Reusing it keeps the two scripts from drifting apart.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runner as plan_runner  # noqa: E402
+import secure  # noqa: E402
 
 
 class Fail(Exception):
@@ -300,6 +301,10 @@ def codex_round(a, meta, n, files):
         cmd += ["-c", "sandbox_workspace_write.network_access=true"]
         if setup == "standard":
             cmd += ["-c", "sandbox_workspace_write.writable_roots=[]"]     # only the write folder, whatever is saved
+    if not (a.research or setup == "own"):
+        # The built-in web search is a way out for whatever the guest read. Off unless asked for.
+        # (Key name per current Codex config docs; older CLIs used tools.web_search.)
+        cmd += ["-c", 'web_search="disabled"', "-c", "tools.web_search=false"]
     for img in a.image or []:
         cmd += ["-i", fwd(img)]
     if model:
@@ -402,7 +407,7 @@ def gemini_round(a, meta, n, files):
         deny.append("command(*)")
     # Research is wanted in a read round: web search and page reads stay on. Only fetches that run
     # or download things are denied. A files-only write round has no web unless --allow web.
-    web = own or not a.write or "web" in a.allow
+    web = own or bool(a.research) or "web" in a.allow       # network off by default, reads included
     deny += ["execute_url(*)", "download_url(*)"] if not own else []
     if web and not own:
         allow.append("read_url(*)")
@@ -453,6 +458,7 @@ def gemini_round(a, meta, n, files):
         extras.append("search_web")
     if "shell" in a.allow and a.write:
         extras.append("run_command")
+    deny += [f"read_file({fwd(p)})" for p in (a.deny_read or [])]
     deny = list(dict.fromkeys(deny))
     settings = Path(meta["run_dir"]) / f"r{n}-settings.json"
     settings.write_text(json.dumps({"permissions": {"allow": allow, "deny": deny}}, indent=1), encoding="utf-8")
@@ -487,7 +493,7 @@ def gemini_round(a, meta, n, files):
         pointer = (f"Read the brief at {brief} with read_file and follow it. Your tools here: {tools}. "
                    f"You may create and edit files {where}. {common} Say what you made and where.")
     else:
-        tools = "read_file, search_web and your research helper" + ("".join(", " + e for e in extras))
+        tools = ("read_file, search_web and your research helper" if web else "read_file") + ("".join(", " + e for e in extras))
         pointer = (f"Read the brief at {brief} with read_file and follow it. You are read-only. "
                    f"Your tools here: {tools}. Writing files is refused. {common}")
     model = a.model or meta.get("model")
@@ -564,14 +570,19 @@ def claude_round(a, meta, n, files):
     read_dirs = list(dict.fromkeys([meta["cwd"]] + meta.get("read_dirs", []) + meta.get("write_dirs", []) + [fwd(meta["run_dir"])]))
     allow = [f"Read({claude_rule_path(d)}/**)" for d in read_dirs]
     own = own_setup(a)
-    tools = "Read,Glob,Grep,WebSearch,WebFetch"      # research is wanted; nothing here can write
-    allow += ["WebSearch", "WebFetch"]
+    # Network is off unless research was asked for: a reader that can fetch a URL can send what it
+    # read to anyone, and a prompt injection in a reviewed file only has to ask it to.
+    web = bool(a.research) or own
+    tools = "Read,Glob,Grep" + (",WebSearch,WebFetch" if web else "")
+    if web:
+        allow += ["WebSearch", "WebFetch"]
     cwd = meta["cwd"]
     if a.write:
         w = claude_rule_path(a.write)
         allow += [f"Read({w}/**)", f"Edit({w}/**)", f"Write({w}/**)"]
-        tools = "Read,Glob,Grep,WebSearch,WebFetch,Edit,Write"
+        tools += ",Edit,Write"
         cwd = fwd(a.write)
+    deny = [f"Read({claude_rule_path(p)})" for p in (a.deny_read or [])]
     if "shell" in a.allow:
         tools += ",Bash"
         allow += ["Bash"]                     # every command, in any folder: only with the user's OK
@@ -582,10 +593,10 @@ def claude_round(a, meta, n, files):
         # settings, permission mode, connectors, plugins and hooks. Our file only adds the folder rules.
         # The write folder is then where it works, not a hard wall: the user's permission mode decides
         # what else is allowed.
-        settings.write_text(json.dumps({"permissions": {"allow": allow}}, indent=1), encoding="utf-8")
+        settings.write_text(json.dumps({"permissions": {"allow": allow, "deny": deny}}, indent=1), encoding="utf-8")
         cmd = prefix + ["-p", "--output-format", "json", "--settings", str(settings)]
     else:
-        settings.write_text(json.dumps({"permissions": {"allow": allow}, "disableAllHooks": True}, indent=1), encoding="utf-8")
+        settings.write_text(json.dumps({"permissions": {"allow": allow, "deny": deny}, "disableAllHooks": True}, indent=1), encoding="utf-8")
         # --tools limits which built-in tools exist at all. --strict-mcp-config with no config loads no
         # connectors. --setting-sources "" drops the user's, the project's and the local settings, so
         # their allow rules and hooks do not apply; our settings file is then the only one. Checked
@@ -688,6 +699,11 @@ def work(a):
     brief_src = Path(a.brief)
     if not brief_src.is_file() or not brief_src.read_text(encoding="utf-8", errors="replace").strip():
         raise Fail(f"brief not found or empty: {a.brief}")
+    hits = secure.scan_text(brief_src.read_text(encoding="utf-8", errors="replace"), "brief")
+    if hits and not a.allow_secrets:
+        raise Fail("the brief looks like it holds a secret, so it was not sent: " +
+                   "; ".join(f"line {h['line']}: {h['kind']} ({h['preview']})" for h in hits[:5]) +
+                   ". Remove it, or pass --allow-secrets if it is not real.")
     for d in a.read:
         if not Path(d).is_dir():
             raise Fail(f"--read is not a folder: {d}")
@@ -721,7 +737,7 @@ def work(a):
         now = datetime.now()
         run_dir = (rt_home() / "runs" / now.strftime("%Y%m%d") /
                    f"{now.strftime('%H%M%S')}-{seat_new}-{slug(a.label or brief_src.stem)}-{secrets.token_hex(2)}")
-    run_dir.mkdir(parents=True, exist_ok=True)
+    secure.private_dir(run_dir)
 
     # One round at a time per conversation. The lock is taken before the record is read, so two
     # rounds can never pick the same round number.
@@ -916,6 +932,7 @@ def work(a):
             "beyond_write_folder": ([x for x in a.allow if x in ("shell", "project-writes", "images")]
                                     + (["own-setup"] if own_setup(a) else [])) or None,
             "guest_setup": guest_setup(a),
+            "network": bool(a.research) or own_setup(a) or "web" in a.allow,
             "seconds": entry["seconds"], "usage": entry["usage"],
             "note": entry["note"], "warning": warning, "error": error,
             "room": meta["room"], "user_notes": None if a.standalone else (take_notes(meta["room"]) or None)}
@@ -1019,12 +1036,21 @@ def main(argv=None):
                          "whatever was saved at setup. Needs the user's OK.")
     ap.add_argument("--locked", action="store_true",
                     help="write round without the user's connectors, skills and hooks, whatever was saved at setup")
+    ap.add_argument("--research", action="store_true",
+                    help="turn the guest's web search and page fetching on. Off by default, reads included: a "
+                         "guest that can fetch a URL can send out what it read. Needs the user's OK.")
+    ap.add_argument("--deny-read", action="append", default=[],
+                    help="a file the guest's file tools must not read (claude and gemini; repeatable)")
+    ap.add_argument("--allow-secrets", action="store_true",
+                    help="send a brief even though the secret scan flagged it (the user confirmed it is not real)")
     ap.add_argument("--model")
     ap.add_argument("--effort")
     ap.add_argument("--image", action="append", help="image to attach (codex only)")
     ap.add_argument("--timeout", type=int, help="seconds before the round is killed (default 1500; 180 for --check)")
     a = ap.parse_args(argv)
     CONFIG = load_config()
+    if not (os.environ.get("ROUNDTABLE_GUEST") or os.environ.get("COUNCIL_GUEST")):
+        secure.maybe_purge(rt_home(), CONFIG)
     checking = a.check
     if not checking:
         a.timeout = a.timeout or 1500

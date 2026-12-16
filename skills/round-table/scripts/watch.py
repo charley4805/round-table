@@ -31,6 +31,7 @@ from urllib.parse import parse_qs, quote, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import challenge  # noqa: E402
 import runner as plan_runner  # noqa: E402
+import secure  # noqa: E402
 
 TOKEN = secrets.token_urlsafe(24)
 ROOT = Path.home() / ".roundtable" / "rooms"
@@ -363,10 +364,10 @@ def finish_challenge(job, request):
         if "answer" in outcome:
             # The host sees the response once at its next normal check-in. This is not a user directive.
             inbox = job.parent.parent / "inbox"
-            inbox.mkdir(exist_ok=True)
-            publish(inbox / (datetime.now().strftime("%Y%m%d-%H%M%S-%f-") + job.name + "-opinion.md"),
-                    {"source": "council_challenge", "seat": request["seat"], "fallback": request["fallback"],
-                     "target": request["target"], "concern": request["concern"], **outcome})
+            name = datetime.now().strftime("%Y%m%d-%H%M%S-%f-") + job.name + "-opinion.md"
+            secure.write_signed_note(inbox, name, json.dumps(
+                {"source": "roundtable_challenge", "seat": request["seat"], "fallback": request["fallback"],
+                 "target": request["target"], "concern": request["concern"], **outcome}, ensure_ascii=False))
     except Exception as exc:
         outcome = {"error": f"Challenge failed: {str(exc)[:300]}"}
     publish(job / "result.json", outcome)
@@ -573,6 +574,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, (UI / url.path[1:]).read_bytes(), "image/png")
         if url.path in ("/mono.woff2", "/hanken400.woff2", "/hanken600.woff2", "/hanken800.woff2"):
             return self.send(200, (UI / url.path[1:]).read_bytes(), "font/woff2")
+        if url.path.startswith("/api/") and not secrets.compare_digest(
+                self.headers.get("X-RoundTable-Token") or "", TOKEN):
+            # Room contents are briefs and answers: no other local user or page may read them.
+            return self.send(403, {"error": "bad token"})
         if url.path == "/api/rooms":
             rooms = sorted((room_summary(f) for f in find_rooms()), key=lambda r: -r["changed"])
             return self.send(200, {"rooms": rooms[:200]})
@@ -596,7 +601,7 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if not self.local() or (origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost")):
             return self.send(403, {"error": "local only"})
-        if not secrets.compare_digest(self.headers.get("X-Council-Token") or "", TOKEN):
+        if not secrets.compare_digest(self.headers.get("X-RoundTable-Token") or "", TOKEN):
             return self.send(403, {"error": "bad token"})
         try:
             body = json.loads(raw or b"{}")
@@ -632,13 +637,9 @@ class Handler(BaseHTTPRequestHandler):
             text = str(body.get("text") or "").strip()
             if not text:
                 return self.send(400, {"error": "empty"})
-            inbox = folder / "inbox"
-            inbox.mkdir(exist_ok=True)
             name = datetime.now().strftime("%Y%m%d-%H%M%S-%f-") + secrets.token_hex(2) + ".md"
-            # Publish only complete notes to the host polling for *.md.
-            tmp = inbox / (name + ".tmp")
-            tmp.write_text(text[:20_000] + "\n", encoding="utf-8")
-            tmp.replace(inbox / name)
+            # Signed, so the host can tell a note typed here from a file dropped into the inbox.
+            secure.write_signed_note(folder / "inbox", name, text[:20_000] + "\n")
             return self.send(200, {"ok": True, "name": name})
         if self.path == "/api/stop":
             stopped, trouble = stop_rounds(folder)

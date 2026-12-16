@@ -367,7 +367,7 @@ document.addEventListener("keydown",e=>{
 });
 
 async function api(path,body){
- const reply=await fetch(path,body?{method:"POST",headers:{"Content-Type":"application/json","X-Council-Token":"__TOKEN__"},body:JSON.stringify(body)}:{});
+ const reply=await fetch(path,body?{method:"POST",headers:{"Content-Type":"application/json","X-RoundTable-Token":"__TOKEN__"},body:JSON.stringify(body)}:{headers:{"X-RoundTable-Token":"__TOKEN__"}});
  const out=await reply.json();
  if(!reply.ok)throw Error(out.error||"Request failed");
  return out;

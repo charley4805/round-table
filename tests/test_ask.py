@@ -283,19 +283,78 @@ class AskTests(unittest.TestCase):
                     self.assertEqual(argv[argv.index("--output-format") + 1], "stream-json")
                     self.assertIn((Path(result["run_dir"]) / "r1-brief.md").as_posix(), argv[argv.index("-p") + 1])
                     deny = self.settings(argv)["permissions"]["deny"]
-                    # Research stays on in a read round: page reads are allowed, never denied.
-                    self.assertLessEqual(set((*GEMINI_DENY, "write_file(*)")) - {"read_url(*)"}, set(deny))
-                    self.assertNotIn("read_url(*)", deny)
+                    # Network is off in a read round unless research was asked for.
+                    self.assertLessEqual(set((*GEMINI_DENY, "write_file(*)", "read_url(*)")), set(deny))
                     self.assertIn("--disable-slash-commands", argv)
                     self.assertEqual(option_values(argv, "--mode"), ["accept-edits"])
                 else:
                     self.assertEqual(argv[:3], ["-p", "--output-format", "json"])
-                    self.assertEqual(argv[argv.index("--tools") + 1], "Read,Glob,Grep,WebSearch,WebFetch")
+                    self.assertEqual(argv[argv.index("--tools") + 1], "Read,Glob,Grep")
+                    self.assertNotIn("WebFetch", self.settings(argv)["permissions"]["allow"])
                     self.assertIn("--strict-mcp-config", argv)
                     self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
                     self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
                     self.assertIs(self.settings(argv)["disableAllHooks"], True)
                     self.assertEqual(launch["brief"], BRIEF)
+
+    def test_network_stays_off_unless_research_is_asked_for(self):
+        # A reader that can fetch a URL can send out what it read; reviews default to no network.
+        for seat in SEATS:
+            with self.subTest(seat=seat, research=False):
+                code, result = self.invoke(seat)
+                self.assert_answer(code, result)
+                self.assertIs(result["network"], False)
+                argv = self.invocation_record()["argv"]
+                if seat == "codex":
+                    self.assertIn('web_search="disabled"', argv)
+                elif seat == "gemini":
+                    self.assertIn("read_url(*)", self.settings(argv)["permissions"]["deny"])
+                else:
+                    self.assertNotIn("WebFetch", option_values(argv, "--tools")[0])
+            with self.subTest(seat=seat, research=True):
+                code, result = self.invoke(seat, extra=["--research"])
+                self.assert_answer(code, result)
+                self.assertIs(result["network"], True)
+                argv = self.invocation_record()["argv"]
+                if seat == "codex":
+                    self.assertNotIn('web_search="disabled"', argv)
+                elif seat == "gemini":
+                    permissions = self.settings(argv)["permissions"]
+                    self.assertNotIn("read_url(*)", permissions["deny"])
+                    self.assertIn("read_url(*)", permissions["allow"])
+                else:
+                    self.assertEqual(option_values(argv, "--tools"), ["Read,Glob,Grep,WebSearch,WebFetch"])
+
+    def test_a_brief_holding_a_secret_is_not_sent(self):
+        leaky = self.root / "leaky.md"
+        leaky.write_text("Review this.\nAWS_ACCESS_KEY_ID=AKIAQWERTYUIOPASDFGH\n", encoding="utf-8")
+        code, result = self.invoke("codex", brief=leaky)
+        self.assertEqual(code, 2, result)
+        self.assertIn("secret", result["error"])
+        self.assertNotIn("AKIAQWERTYUIOPASDFGH", result["error"])
+        self.assertFalse(self.invocation.exists())
+        code, result = self.invoke("codex", brief=leaky, extra=["--allow-secrets"])
+        self.assert_answer(code, result)
+
+    def test_deny_read_reaches_the_file_rules(self):
+        secret = self.project / "secrets.env"
+        secret.write_text("x", encoding="utf-8")
+        code, result = self.invoke("claude", extra=["--deny-read", str(secret)])
+        self.assert_answer(code, result)
+        deny = self.settings(self.invocation_record()["argv"])["permissions"]["deny"]
+        self.assertTrue(any(rule.startswith("Read(") and rule.endswith("secrets.env)") for rule in deny), deny)
+        code, result = self.invoke("gemini", extra=["--deny-read", str(secret)])
+        self.assert_answer(code, result)
+        deny = self.settings(self.invocation_record()["argv"])["permissions"]["deny"]
+        self.assertIn(f"read_file({secret.resolve().as_posix()})", deny)
+
+    def test_run_folders_are_private(self):
+        if os.name == "nt":
+            self.skipTest("POSIX permissions")
+        code, result = self.invoke("codex")
+        self.assert_answer(code, result)
+        self.assertEqual(Path(result["run_dir"]).stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.home.stat().st_mode & 0o777, 0o700)
 
     def test_follow_up_in_each_seat_resumes_the_saved_session(self):
         followup = self.root / "next brief.md"
@@ -627,7 +686,7 @@ class AskTests(unittest.TestCase):
                 self.assertNotIn(flag, argv)
             self.assertNotIn("disableAllHooks", settings)
         else:
-            self.assertEqual(option_values(argv, "--tools"), ["Read,Glob,Grep,WebSearch,WebFetch,Edit,Write"])
+            self.assertEqual(option_values(argv, "--tools"), ["Read,Glob,Grep,Edit,Write"])
             self.assertIn("--strict-mcp-config", argv)
             self.assertEqual(option_values(argv, "--setting-sources"), [""])
             self.assertEqual(option_values(argv, "--permission-mode"), ["dontAsk"])

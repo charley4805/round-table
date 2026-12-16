@@ -21,6 +21,9 @@ import tempfile
 import time
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import secure  # noqa: E402
+
 
 PROVIDERS = ("claude", "codex", "gemini")
 GUEST_PREFERENCE = ("gemini", "codex", "claude")
@@ -58,8 +61,19 @@ def save(path: Path, value) -> None:
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+_PRIVATE_HOMES: set = set()
+
+
 def rt_home() -> Path:
-    return Path(os.environ.get("ROUNDTABLE_HOME") or Path.home() / ".roundtable")
+    """The Round Table home, owner-only (0700) so no other user can read its records."""
+    home = Path(os.environ.get("ROUNDTABLE_HOME") or Path.home() / ".roundtable")
+    if str(home) not in _PRIVATE_HOMES:
+        try:
+            secure.private_dir(home)
+            _PRIVATE_HOMES.add(str(home))
+        except OSError:
+            pass
+    return home
 
 
 def slug(s):
@@ -99,7 +113,8 @@ def join_room(name, run_dir, host=None):
 def take_notes(room):
     """Notes the user left in the room from the live viewer (`watch.py`), oldest first.
 
-    Each note is handed to the host once: after it is read it moves to inbox/seen/.
+    Each note is handed to the host once: after it is read it moves to inbox/seen/. A note the
+    viewer did not sign is passed on marked as untrusted data, never as a user instruction.
     """
     inbox = room_folder(room) / "inbox"
     notes = []
@@ -108,12 +123,16 @@ def take_notes(room):
     for note in sorted(inbox.glob("*.md")):
         try:
             text = note.read_text(encoding="utf-8", errors="replace").strip()
+            signed = secure.note_is_signed(note, note.read_text(encoding="utf-8", errors="replace"))
             (inbox / "seen").mkdir(exist_ok=True)
             note.replace(inbox / "seen" / note.name)
+            sig = note.with_name(note.name + ".sig")
+            if sig.is_file():
+                sig.replace(inbox / "seen" / sig.name)
         except OSError:
             continue
         if text:
-            notes.append(text)
+            notes.append(text if signed else secure.UNVERIFIED + text)
     return notes
 
 
@@ -390,6 +409,8 @@ def command(provider: str, mode: str, run_dir: Path, model=None, effort=None,
         args += ["--disable", "apps", "--disable", "plugins", "--disable", "hooks", "-c", "notify=[]"]
         # A saved "always allow" command rule would run outside the sandbox.
         args += ["--ignore-rules"]
+        # No built-in web search: a reviewer or builder that can fetch can send out what it read.
+        args += ["-c", 'web_search="disabled"', "-c", "tools.web_search=false"]
         if not review:
             # The checkout is the only place a builder writes, whatever extra roots the user has saved.
             args += ["-c", "sandbox_workspace_write.writable_roots=[]"]
@@ -658,7 +679,7 @@ def run(args) -> int:
     root = (Path(args.artifacts) if args.artifacts else rt_home() / "runs").resolve()
     if root == repo or repo in root.parents:
         raise RunError("Keep run artifacts outside the target checkout so they do not contaminate its diff.")
-    root.mkdir(parents=True, exist_ok=True)
+    secure.private_dir(root)
     run_dir = Path(tempfile.mkdtemp(prefix="rt-", dir=root))
     record = {"status": "running", "mode": args.mode, "provider": provider, "roles": roles,
               "repo": str(repo), "plan": str(plan), "plan_sha256": digest(plan_body),
@@ -987,6 +1008,8 @@ def main(argv=None) -> int:
         if (os.environ.get("ROUNDTABLE_GUEST") or os.environ.get("COUNCIL_GUEST")) and args.mode in ("review", "build", "inspect"):
             raise RunError("This agent was itself called as a Council guest, and a guest does not call "
                            "other agents. Do the task yourself.")
+        if not (os.environ.get("ROUNDTABLE_GUEST") or os.environ.get("COUNCIL_GUEST")):
+            secure.maybe_purge(rt_home(), load_config())
         if args.mode == "setup":
             print(json.dumps(save_setup(args), indent=2))
             return 0
