@@ -13,6 +13,8 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
+# Probe semantics are tested directly; the sign-in cache has its own test in test_runner.
+os.environ["ROUNDTABLE_PROBE_TTL"] = "0"
 SPEC = importlib.util.spec_from_file_location("runner", ROOT / "skills/round-table/scripts/runner.py")
 runner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(runner)
@@ -312,6 +314,21 @@ class RunnerTests(unittest.TestCase):
         code, _, _, error = self.invoke(mode="inspect", extra=("--base", self.base, "--resume", str(previous)))
         self.assertEqual(code, 1)
         self.assertIn("fresh session", error)
+
+    def test_a_huge_diff_is_truncated_with_an_instruction_to_read_the_rest(self):
+        (self.repo / "existing.py").write_text("changed line\n" * 500)
+        with patch.object(runner, "MAX_DIFF_CHARS", 1000):
+            code, record, path, _ = self.invoke(mode="inspect", extra=("--base", self.base))
+        self.assertEqual(code, 0, record)
+        self.assertIs(record["diff_truncated"], True)
+        prompt = (path.parent / "prompt.txt").read_text()
+        self.assertIn("DIFF TRUNCATED at 1000", prompt)
+        self.assertIn("existing.py", prompt.split("CHANGE MANIFEST", 1)[1])
+
+    def test_reviews_and_builds_switch_off_codex_web_search(self):
+        code, record, path, _ = self.invoke(host="claude", extra=("--reviewer", "codex"))
+        self.assertEqual(code, 0, record)
+        self.assertIn('web_search="disabled"', json.loads((path.parent / "command.json").read_text()))
 
     def test_changed_code_during_inspection_fails(self):
         (self.repo / "new.py").write_text("original new file")
@@ -884,6 +901,25 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((report["suggested_default_guest"], report["usable_guests"]), (None, []))
         with patch.object(runner, "cli_prefix", side_effect=runner.RunError("missing")):
             self.assertFalse(runner.probe_seat("gemini")["installed"])
+
+    def test_sign_in_probes_are_cached_briefly_and_forgotten_on_recheck(self):
+        calls = []
+
+        def probe(provider, **_):
+            calls.append(provider)
+            return {"installed": True, "executable": "x", "version": "1", "signed_in": True}
+        with patch.dict(os.environ, {"ROUNDTABLE_PROBE_TTL": "600"}), patch.object(runner, "probe_seat", probe):
+            runner.seats_report("claude")
+            runner.seats_report("claude")
+            self.assertEqual(sorted(calls), sorted(runner.PROVIDERS), "second report came from the cache")
+            if os.name != "nt":
+                self.assertEqual((runner.rt_home() / "probe-cache.json").stat().st_mode & 0o777, 0o600)
+            runner.forget_probes()
+            runner.seats_report("claude")
+            self.assertEqual(len(calls), 2 * len(runner.PROVIDERS))
+        with patch.dict(os.environ, {"ROUNDTABLE_PROBE_TTL": "0"}), patch.object(runner, "probe_seat", probe):
+            runner.seats_report("claude")
+            self.assertEqual(len(calls), 3 * len(runner.PROVIDERS))
 
     def test_one_working_tool_falls_back_to_a_fresh_copy_of_the_host(self):
         def only_claude(provider, override=None):

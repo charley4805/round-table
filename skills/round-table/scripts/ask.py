@@ -947,6 +947,7 @@ def check(a, parse):
     Being installed, or even signed in, does not prove a tool can answer (no paid plan, an expired
     login). This does. What it finds is saved, so a tool that failed is not offered as a guest.
     """
+    plan_runner.forget_probes()             # a recheck must see the accounts as they are now
     before = plan_runner.seats_report(a.host)["seats"]
     base = rt_home() / "checks" / datetime.now().strftime("%Y%m%d-%H%M%S")
     place = base / "empty"

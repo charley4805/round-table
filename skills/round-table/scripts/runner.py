@@ -30,6 +30,7 @@ GUEST_PREFERENCE = ("gemini", "codex", "claude")
 # The Gemini family is reached through the Antigravity CLI, whose executable is `agy`.
 EXECUTABLE = {"claude": "claude", "codex": "codex", "gemini": "agy"}
 SEVERITIES = ("high", "medium", "low")
+MAX_DIFF_CHARS = 200_000
 REVIEW_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {
@@ -731,6 +732,12 @@ def run(args) -> int:
         if before:
             save(run_dir / "snapshot.json", before)
             diff = git(repo, "diff", "--no-ext-diff", "--no-textconv", before["base"], "--").decode("utf-8", errors="replace")
+            if len(diff) > MAX_DIFF_CHARS:
+                # Past this the prompt costs more than it helps and may not fit the context at all.
+                diff = (diff[:MAX_DIFF_CHARS] + f"\n[DIFF TRUNCATED at {MAX_DIFF_CHARS} of {len(diff)} characters. "
+                        "Read every remaining file in the manifest yourself, by path, before giving a verdict, and "
+                        "list under limitations anything you could not read.]\n")
+                record["diff_truncated"] = True
             prompt += "\nCHANGE MANIFEST (read every added/changed file; deleted files are in diff):\n"
             prompt += json.dumps(before, ensure_ascii=False) + "\nTRACKED DIFF:\n" + diff
         if args.feedback:
@@ -884,8 +891,48 @@ def probe_seat(provider: str, *, windows_claude_login: bool | None = None, confi
     return info
 
 
+PROBE_TTL = 600     # seconds a sign-in probe is trusted; ROUNDTABLE_PROBE_TTL=0 turns the cache off
+
+
+def probe_seat_cached(provider: str) -> dict:
+    """probe_seat, remembered for a few minutes. Probing spawns two CLI processes per seat with
+    20-30 s timeouts; the first Ask, the table and every Live challenge would otherwise pay it."""
+    try:
+        ttl = int(os.environ.get("ROUNDTABLE_PROBE_TTL", PROBE_TTL))
+    except ValueError:
+        ttl = PROBE_TTL
+    try:
+        exe = shutil.which(EXECUTABLE[provider]) or ""
+        stamp = f"{exe}|{Path(exe).stat().st_mtime if exe else 0}"
+    except OSError:
+        stamp = ""
+    cache_file = rt_home() / "probe-cache.json"
+    if ttl > 0:
+        try:
+            cache = json.loads(cache_file.read_text(encoding="utf-8"))
+            hit = cache.get(provider) if isinstance(cache, dict) else None
+            if isinstance(hit, dict) and hit.get("stamp") == stamp and time.time() - hit.get("at", 0) < ttl:
+                return hit["info"]
+        except (OSError, ValueError):
+            pass
+    info = probe_seat(provider)
+    if ttl > 0 and info.get("signed_in") is not None:      # an inconclusive probe is not remembered
+        try:
+            cache = json.loads(cache_file.read_text(encoding="utf-8")) if cache_file.is_file() else {}
+            cache = cache if isinstance(cache, dict) else {}
+            cache[provider] = {"stamp": stamp, "at": time.time(), "info": info}
+            secure.private_write(cache_file, json.dumps(cache))
+        except (OSError, ValueError):
+            pass
+    return info
+
+
+def forget_probes() -> None:
+    (rt_home() / "probe-cache.json").unlink(missing_ok=True)
+
+
 def seats_report(host: str | None) -> dict:
-    seats = {provider: probe_seat(provider) for provider in PROVIDERS}
+    seats = {provider: probe_seat_cached(provider) for provider in PROVIDERS}
     config = load_config()
     # What the live test (`ask.py --check`) last found: a seat can be installed and signed in and
     # still not answer, for example with no paid plan.
@@ -911,6 +958,7 @@ def seats_report(host: str | None) -> dict:
 
 
 def save_setup(args) -> dict:
+    forget_probes()
     guest = args.default_guest
     config = load_config(for_update=True)
     if args.windows_claude_login is not None:

@@ -12,6 +12,8 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+# Probe semantics are tested directly; the sign-in cache has its own test in test_runner.
+os.environ["ROUNDTABLE_PROBE_TTL"] = "0"
 SPEC = importlib.util.spec_from_file_location("ask", ROOT / "skills/round-table/scripts/ask.py")
 ask = importlib.util.module_from_spec(SPEC)
 with patch.object(sys, "path", sys.path.copy()):

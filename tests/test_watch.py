@@ -16,6 +16,8 @@ import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
+# Probe semantics are tested directly; the sign-in cache has its own test in test_runner.
+os.environ["ROUNDTABLE_PROBE_TTL"] = "0"
 
 
 def load(name):

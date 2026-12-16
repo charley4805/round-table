@@ -327,7 +327,7 @@ def reviewer_for(state, target):
         if WINDOWS_CLAUDE_LOGIN is not None and seat == "claude":
             status = plan_runner.probe_seat(seat, windows_claude_login=WINDOWS_CLAUDE_LOGIN)
         else:
-            status = plan_runner.probe_seat(seat)
+            status = plan_runner.probe_seat_cached(seat)
         if status["installed"] and status["signed_in"] is not False:
             return {"seat": seat, "fallback": seat in used}
     return None
