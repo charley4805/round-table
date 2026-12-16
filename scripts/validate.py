@@ -36,21 +36,22 @@ def validate(root=ROOT):
     for folder in (".claude-plugin", ".codex-plugin"):
         try:
             manifest = json.loads((root / folder / "plugin.json").read_text(encoding="utf-8"))
-            if manifest.get("name") != "claudex-loop" or not manifest.get("version"):
+            if manifest.get("name") != "round-table" or not manifest.get("version"):
                 errors.append(f"{folder}: missing name/version")
         except (OSError, ValueError) as exc:
             errors.append(f"{folder}: {exc}")
     marketplace = json.loads((root / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
-    if marketplace["plugins"][0]["name"] != "claudex-loop":
+    if marketplace["plugins"][0]["name"] != "round-table":
         errors.append("Claude marketplace plugin name mismatch")
-    for script in ("skills/council/scripts/runner.py", "skills/council/scripts/ask.py", "skills/council/scripts/watch.py",
-                   "skills/council/scripts/challenge.py", "skills/claudex-loop/scripts/runner.py"):
+    for script in ("runner.py", "ask.py", "watch.py", "challenge.py", "table.py", "findings.py", "connectors.py",
+                   "secure.py"):
+        script = "skills/round-table/scripts/" + script
         if not (root / script).is_file():
             errors.append(f"Missing script: {script}")
     for asset in ("index.html", "glass.css", "mono.woff2", "geist.txt", "sky.png", "dither.png", "hanken400.woff2",
                   "hanken600.woff2", "hanken800.woff2", "hanken.txt", "simple-icons.txt"):
-        if not (root / "skills/council/scripts/watch" / asset).is_file():
-            errors.append(f"Missing Council Live asset {asset}")
+        if not (root / "skills/round-table/scripts/watch" / asset).is_file():
+            errors.append(f"Missing Round Table Live asset {asset}")
     for image in re.findall(r'(?:src|srcset)="(assets/[^"]+)"', (root / "README.md").read_text(encoding="utf-8")):
         if not (root / image).is_file():
             errors.append(f"README.md: missing image {image}")

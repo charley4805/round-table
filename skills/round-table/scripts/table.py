@@ -49,6 +49,7 @@ LENSES = {
 DEFAULT_BUDGET = 60_000         # characters of diff per brief
 DEFAULT_FILES = 25              # files per chunk
 MAX_CROSS_EXAM = 25             # single-source issues sent to one verifier at a time
+MAX_INLINE_BYTES = 1_000_000    # an untracked file larger than this is listed, not pasted
 MAX_FILES = 400                 # more than this in scope: narrow it rather than spend on noise
 DEFAULT_IGNORE = ["node_modules", ".venv", "venv", "__pycache__", ".git", "*.min.js", "*.map",
                   "*.png", "*.jpg", "*.jpeg", "*.gif", "*.ico", "*.pdf", "*.woff", "*.woff2", "*.ttf"]
@@ -112,11 +113,12 @@ def scope(args, repo: Path, ignore: list[str]) -> dict:
             text = git(repo, "diff", "--no-ext-diff", "--no-textconv", snap["base"], "--", path)
         except plan_runner.RunError:
             text = ""
-        if not text:     # untracked: show the whole file as added
+        if not text:     # untracked: show the whole file as added, unless it is too big to inline
             full = repo / path
             try:
-                body = full.read_text(encoding="utf-8", errors="replace")
-                text = f"--- /dev/null\n+++ b/{path}\n" + "".join("+" + l for l in body.splitlines(True))
+                if full.stat().st_size <= MAX_INLINE_BYTES:
+                    body = full.read_text(encoding="utf-8", errors="replace")
+                    text = f"--- /dev/null\n+++ b/{path}\n" + "".join("+" + l for l in body.splitlines(True))
             except OSError:
                 text = ""
         diffs[path] = text
@@ -296,6 +298,10 @@ def review(args) -> dict:
 
     # Egress gate: every file a guest is pointed at. (A diff's added lines are in the current files.)
     hits = secure.scan_files(repo, sc["files"], ignore)
+    for path, diff in sc["diffs"].items():
+        # Removed lines are pasted into briefs too, and a deleted key is still a live key.
+        removed = "\n".join(l[1:] for l in diff.splitlines() if l.startswith("-") and not l.startswith("---"))
+        hits += [{**h, "file": f"{path} (removed line)"} for h in secure.scan_text(removed, path)]
     if hits and not args.allow_secrets:
         raise TableError("the secret scan flagged files in scope, so nothing was sent: " +
                          "; ".join(f"{h['file']}:{h['line']} {h['kind']} ({h['preview']})" for h in hits[:8]) +

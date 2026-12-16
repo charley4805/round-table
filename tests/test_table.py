@@ -279,6 +279,17 @@ class TableTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertNotIn("config.py", json.loads(Path(out["table"]).read_text())["scope"]["files"])
 
+    def test_a_secret_removed_by_the_change_still_stops_the_table(self):
+        git = lambda *a: subprocess.run(["git", *a], cwd=self.repo, check=True, capture_output=True)
+        (self.repo / "settings.py").write_text("TOKEN = 'ghp_" + "Ab1" * 13 + "'\n")
+        git("add", ".")
+        git("commit", "-qm", "oops")
+        (self.repo / "settings.py").write_text("TOKEN = os.environ['TOKEN']\n")
+        code, out = self.run_table()
+        self.assertEqual(code, 2, out)
+        self.assertIn("settings.py (removed line)", out["error"])
+        self.assertEqual(self.calls(), [])
+
     def test_one_reviewer_failing_does_not_sink_the_table(self):
         with patch.dict(os.environ, {"FAKE_ANSWER_CLAUDE": "I could not produce JSON."}):
             code, out = self.run_table("--no-cross-exam")
@@ -370,13 +381,16 @@ class ConnectorTests(unittest.TestCase):
 
         def fake_gh(*args, stdin=None):
             calls.append(args)
-            if args[-1].endswith("/files"):
-                return json.dumps([{"filename": "app.py", "patch": "@@ -1 +10 @@\n+x"}])
+            if "--jq" in args:
+                return json.dumps({"filename": "app.py", "patch": "@@ -1 +10 @@\n+x"}) + "\n" + \
+                    json.dumps({"filename": "b.py", "patch": ""}) + "\n"
             return json.dumps({"head": {"sha": "abc"}})
         with patch.object(connectors, "gh", fake_gh):
             out = connectors.publish_github(self.table, [self.issue], self.args())
         self.assertTrue(out["dry_run"])
+        self.assertEqual(len(out["payload"]["comments"]), 1)
         self.assertFalse(any("POST" in a for a in calls))
+        self.assertEqual(len(connectors.parse_pages('[{"a": 1}, {"b": 2}]')), 2)
 
     def test_jira_payload_and_validation(self):
         out = connectors.publish_jira(self.table, [self.issue], self.args())

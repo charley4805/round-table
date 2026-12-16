@@ -10,7 +10,7 @@ Start with `ask.py <seat> --host <host> --room <id> --back-and-forth --brief <fi
 
 Answer what the guest actually said. Say what changed your mind or which specific point you still dispute. Read `user_notes` after each round and check `ask.py --room <id> --notes` before the next dispatch. Close with a host message using `--say` that states the decision or remaining disagreement. Never invent a dispute to make a recording more interesting.
 
-**Challenge this** lets the user ask for a single independent assessment at any point in Council Live. The reviewer sees selected public messages through the challenged claim. Give the reasoning behind your position and key constraints in the room. Weigh the answer when it arrives in `user_notes` and acknowledge it in the room. Keep the original pair, round limit and sign-off rules.
+**Challenge this** lets the user ask for a single independent assessment at any point in Round Table Live. The reviewer sees selected public messages through the challenged claim. Give the reasoning behind your position and key constraints in the room. Weigh the answer when it arrives in `user_notes` and acknowledge it in the room. Keep the original pair, round limit and sign-off rules.
 
 ## How a next round works
 

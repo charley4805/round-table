@@ -1,0 +1,9 @@
+{
+  "name": "round-table",
+  "description": "Round Table: several model families (Claude, Codex, Gemini through Antigravity) review the same change blind and in parallel; findings are anchored to the code, merged, cross-examined and published to Markdown, SARIF, GitHub, Jira or any webhook. Also a blind second opinion, back and forth, hand-off build and the full plan-review-build-inspect loop. Derived from Council (MIT).",
+  "author": {"name": "Christopher Harley", "email": "chris@xspan.ai"},
+  "homepage": "https://github.com/charley4805/round-table",
+  "license": "MIT",
+  "keywords": ["code-review", "multi-model", "cross-model", "security-review", "codex", "gemini", "claude", "sarif", "skills"],
+  "version": "1.0.0"
+}

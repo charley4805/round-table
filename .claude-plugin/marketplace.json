@@ -1,0 +1,12 @@
+{
+  "name": "round-table",
+  "owner": {"name": "Christopher Harley", "email": "chris@xspan.ai"},
+  "plugins": [
+    {
+      "name": "round-table",
+      "source": "./",
+      "description": "Multi-model code and plan review with verified, merged findings.",
+      "version": "1.0.0"
+    }
+  ]
+}

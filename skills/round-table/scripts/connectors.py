@@ -187,6 +187,26 @@ def gh(*args, stdin: str | None = None) -> str:
     return proc.stdout.decode("utf-8", errors="replace")
 
 
+def parse_pages(text: str) -> list[dict]:
+    """`gh api --paginate --jq '.[]'` prints one object per line; a plain array is accepted too."""
+    text = text.strip()
+    if text.startswith("["):
+        try:
+            value = json.loads(text)
+            return [x for x in value if isinstance(x, dict)]
+        except ValueError:
+            pass
+    out = []
+    for line in text.splitlines():
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            out.append(value)
+    return out
+
+
 def pr_ref(args) -> tuple[str, int]:
     raw = str(args.pr or "")
     m = re.match(r"https://github\.com/([^/]+/[^/]+)/pull/(\d+)", raw)
@@ -235,7 +255,8 @@ def github_payload(table: dict, issues: list[dict], head_sha: str, files: list[d
 def publish_github(table: dict, issues: list[dict], args) -> dict:
     repo, number = pr_ref(args)
     head = json.loads(gh("api", f"repos/{repo}/pulls/{number}"))["head"]["sha"]
-    files = json.loads(gh("api", "--paginate", f"repos/{repo}/pulls/{number}/files"))
+    files = parse_pages(gh("api", "--paginate", f"repos/{repo}/pulls/{number}/files",
+                           "--jq", ".[] | {filename, patch}"))
     payload = github_payload(table, issues, head, files)
     if not args.yes:
         return {"ok": True, "dry_run": True, "target": f"{repo}#{number}", "payload": payload}

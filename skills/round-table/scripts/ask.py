@@ -305,6 +305,8 @@ def codex_round(a, meta, n, files):
         # The built-in web search is a way out for whatever the guest read. Off unless asked for.
         # (Key name per current Codex config docs; older CLIs used tools.web_search.)
         cmd += ["-c", 'web_search="disabled"', "-c", "tools.web_search=false"]
+    if a.deny_read:
+        note += "; --deny-read is not enforceable for codex (its read-only sandbox limits writes, not reads)"
     for img in a.image or []:
         cmd += ["-i", fwd(img)]
     if model:

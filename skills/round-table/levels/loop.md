@@ -1,6 +1,6 @@
 # The Loop
 
-The full version, for work that is expensive to get wrong: auth, data models, concurrency, migrations, payments, a new system from nothing. It is too heavy for anything small; if the work is small, say so and offer an Ask or a plain review instead. Read [../SKILL.md](../SKILL.md) first; its rules apply here. This is the workflow that used to be called Claudex Loop.
+The full version, for work that is expensive to get wrong: auth, data models, concurrency, migrations, payments, a new system from nothing. It is too heavy for anything small; if the work is small, say so and offer an Ask or a plain review instead. Read [../SKILL.md](../SKILL.md) first; its rules apply here. It is derived from Council's Loop (formerly Claudex Loop).
 
 The current conversation owns requirements, planning and coordination. A guest reviews the plan. Either the host or a guest builds. A family that did not build inspects the final code in a fresh session.
 
@@ -144,7 +144,7 @@ If the user explicitly chooses to proceed without independent approval, record t
 
 **Tie-break by the third family.** When a review with one guest is stuck at the cap on a technical point, you may ask the unused family once before going to the user: an [Ask](../SKILL.md) that gives the two positions as "A" and "B", with no model names and no hint of which is yours, plus the evidence for each. Report its answer beside the two positions. It informs the user's decision and does not make it. Never use this for taste, scope or product questions.
 
-**On-demand challenge.** In Council Live the user can request an independent check at any round. The reviewer weighs a live disagreement or tests a shared claim using the visible context. Check the result when it reaches the host. If the same objection is still open at the cap, report the existing assessment alongside both positions. Do not repeat the call for unchanged evidence. This advice cannot change the plan-bound verdict or extend the review cap.
+**On-demand challenge.** In Round Table Live the user can request an independent check at any round. The reviewer weighs a live disagreement or tests a shared claim using the visible context. Check the result when it reaches the host. If the same objection is still open at the cap, report the existing assessment alongside both positions. Do not repeat the call for unchanged evidence. This advice cannot change the plan-bound verdict or extend the review cap.
 
 **Then the user signs off.** Present the reviewed plan, what the review improved, and remaining limits. If implementation is not already authorized, ask for that decision, and who builds.
 

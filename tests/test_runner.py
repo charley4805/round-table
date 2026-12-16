@@ -93,7 +93,7 @@ else:
 
 class RunnerTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="claudex-test-")
+        self.temp = tempfile.TemporaryDirectory(prefix="rt-test-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.repo = self.root / "repo with spaces"
