@@ -22,6 +22,7 @@ import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import providers as P  # noqa: E402
 import secure  # noqa: E402
 
 
@@ -378,8 +379,7 @@ def gemini_settings(repo: Path, run_dir: Path) -> dict:
     def target(path: Path) -> str:
         return str(path).replace("\\", "/")
     return {"permissions": {"allow": [f"read_file({target(repo)})", f"read_file({target(run_dir)})"],
-                            "deny": ["write_file(*)", "command(*)", "mcp(*)", "read_url(*)",
-                                     "execute_url(*)", "download_url(*)"]}}
+                            "deny": P.gemini_review_deny()}}
 
 
 def command(provider: str, mode: str, run_dir: Path, model=None, effort=None,
@@ -392,7 +392,7 @@ def command(provider: str, mode: str, run_dir: Path, model=None, effort=None,
         args = (["--model", model] if model else []) + (["--effort", effort] if effort else [])
         # accept-edits is named so the run never falls into a mode that runs commands unasked.
         args += ["--mode", "accept-edits", "--settings", str(run_dir / "gemini-settings.json"),
-                 "--disable-slash-commands", "--output-format", "stream-json",
+                 "--disable-slash-commands", "--output-format", "stream-json",   # P.GEMINI_SAFE_FLAGS
                  "--json-schema", str(run_dir / "schema.json")]
         if session:
             args += ["--conversation", session]
@@ -407,17 +407,17 @@ def command(provider: str, mode: str, run_dir: Path, model=None, effort=None,
                  ["-s", "read-only" if review else "workspace-write"])
         args += ["-c", 'approval_policy="never"', "--json", "-o", str(run_dir / "reply.txt")]
         # Plugins/apps (computer use, browser) and the notify hook act outside the sandbox.
-        args += ["--disable", "apps", "--disable", "plugins", "--disable", "hooks", "-c", "notify=[]"]
+        # Every feature that acts outside the sandbox, shared with ask.py (Council disabled only three).
+        args += P.codex_feature_flags() + ["-c", "notify=[]"]
         # A saved "always allow" command rule would run outside the sandbox.
         args += ["--ignore-rules"]
         # No built-in web search: a reviewer or builder that can fetch can send out what it read.
-        args += ["-c", 'web_search="disabled"', "-c", "tools.web_search=false"]
+        args += P.codex_web_off()
         if not review:
             # The checkout is the only place a builder writes, whatever extra roots the user has saved.
             args += ["-c", "sandbox_workspace_write.writable_roots=[]"]
         # Reviews always; builds too unless the user chose to give builders their connectors (#43).
-        for name in mcp_off:
-            args += ["-c", f"mcp_servers.{name}.enabled=false"]
+        args += P.codex_mcp_off(mcp_off)
         if review:
             args += ["--skip-git-repo-check", "--output-schema", str(run_dir / "schema.json")]
         if model:
@@ -427,8 +427,8 @@ def command(provider: str, mode: str, run_dir: Path, model=None, effort=None,
         return args + ["-"]
     args = ["-p", "--output-format", "json", "--permission-prompts", "none"]
     if review:
-        args += ["--safe-mode", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-                 "--tools", "Read,Glob,Grep", "--allowedTools", "Read,Glob,Grep",
+        args += ["--safe-mode", "--strict-mcp-config", "--mcp-config", P.CLAUDE_EMPTY_MCP,
+                 "--tools", P.claude_tools(), "--allowedTools", P.claude_tools(),
                  "--permission-mode", "dontAsk", "--no-chrome",
                  "--json-schema", json.dumps(REVIEW_SCHEMA, separators=(",", ":"))]
     else:
@@ -438,7 +438,7 @@ def command(provider: str, mode: str, run_dir: Path, model=None, effort=None,
         # build; a TTS hook spoke the builder's reply), and MCP tools act outside the checkout.
         args += ["--permission-mode", "acceptEdits", "--settings", '{"disableAllHooks":true}']
         if not connectors:
-            args += ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
+            args += ["--strict-mcp-config", "--mcp-config", P.CLAUDE_EMPTY_MCP]
     if session:
         args += ["--resume", session]
     if model:

@@ -61,6 +61,7 @@ WINDOWS = os.name == "nt"
 # saved choices and the Codex MCP listing. Reusing it keeps the two scripts from drifting apart.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runner as plan_runner  # noqa: E402
+import providers as P  # noqa: E402
 import secure  # noqa: E402
 
 
@@ -265,9 +266,7 @@ def codex_round(a, meta, n, files):
         # A read round, or a locked write round. The sandbox only governs shell commands; without
         # this a "read-only" guest still holds the user's connectors, MCP servers and hooks. Checked
         # live on 0.169.0: with these switches its tool list shows none of them.
-        cmd += ["--ignore-user-config", "--ignore-rules"]
-        for feature in ("apps", "plugins", "hooks", "multi_agent", "computer_use", "browser_use"):
-            cmd += ["--disable", feature]
+        cmd += ["--ignore-user-config", "--ignore-rules"] + P.codex_feature_flags()
         if cfg.get("service_tier"):
             cmd += ["-c", f"service_tier={toml(cfg['service_tier'])}"]
         win = (cfg.get("windows") or {}).get("sandbox") if isinstance(cfg.get("windows"), dict) else None
@@ -277,12 +276,9 @@ def codex_round(a, meta, n, files):
     elif setup == "standard":
         # A build with its tools but not the user's connectors: their model settings stay, while
         # apps, plugins, hooks, saved command rules and every MCP server are switched off.
-        cmd += ["--ignore-rules", "-c", "notify=[]"]
-        for feature in ("apps", "plugins", "hooks", "multi_agent", "computer_use", "browser_use"):
-            cmd += ["--disable", feature]
+        cmd += ["--ignore-rules", "-c", "notify=[]"] + P.codex_feature_flags()
         servers = getattr(a, "mcp_off", [])        # listed before launch, in work()
-        for name in servers:
-            cmd += ["-c", f"mcp_servers.{name}.enabled=false"]
+        cmd += P.codex_mcp_off(servers)
         note = "build tools on; connectors, plugins, hooks and MCP servers off" + (
             f" ({', '.join(servers)})" if servers else "")
     else:
@@ -304,7 +300,7 @@ def codex_round(a, meta, n, files):
     if not (a.research or setup == "own"):
         # The built-in web search is a way out for whatever the guest read. Off unless asked for.
         # (Key name per current Codex config docs; older CLIs used tools.web_search.)
-        cmd += ["-c", 'web_search="disabled"', "-c", "tools.web_search=false"]
+        cmd += P.codex_web_off()
     if a.deny_read:
         note += "; --deny-read is not enforceable for codex (its read-only sandbox limits writes, not reads)"
     for img in a.image or []:
@@ -404,13 +400,13 @@ def gemini_round(a, meta, n, files):
     # except one the user opened up (their own setup, or --allow shell), and in those the write
     # folder binds the file tools only.
     shell = bool(a.write) and (own or "shell" in a.allow)
-    deny = [] if own else ["mcp(*)"]
+    deny = [] if own else ["mcp(*)"]       # P.GEMINI_NO_TOOLS; commands are decided just below
     if not shell:
         deny.append("command(*)")
     # Research is wanted in a read round: web search and page reads stay on. Only fetches that run
     # or download things are denied. A files-only write round has no web unless --allow web.
     web = own or bool(a.research) or "web" in a.allow       # network off by default, reads included
-    deny += ["execute_url(*)", "download_url(*)"] if not own else []
+    deny += [r for r in P.GEMINI_NO_NETWORK if r != "read_url(*)"] if not own else []
     if web and not own:
         allow.append("read_url(*)")
     elif not own:
@@ -508,7 +504,7 @@ def gemini_round(a, meta, n, files):
     if not own:
         # --disable-slash-commands stops slash commands and skills in the brief from being expanded.
         # accept-edits is named so the round never falls into a mode that runs commands unasked.
-        cmd += ["--disable-slash-commands", "--mode", "accept-edits"]
+        cmd += list(P.GEMINI_SAFE_FLAGS)
     cmd += ["--settings", str(settings), "--output-format", "stream-json"]
     if meta.get("session_id"):
         cmd += ["--conversation", meta["session_id"]]
@@ -575,7 +571,7 @@ def claude_round(a, meta, n, files):
     # Network is off unless research was asked for: a reader that can fetch a URL can send what it
     # read to anyone, and a prompt injection in a reviewed file only has to ask it to.
     web = bool(a.research) or own
-    tools = "Read,Glob,Grep" + (",WebSearch,WebFetch" if web else "")
+    tools = P.claude_tools(web=web)
     if web:
         allow += ["WebSearch", "WebFetch"]
     cwd = meta["cwd"]

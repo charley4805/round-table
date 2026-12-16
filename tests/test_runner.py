@@ -462,7 +462,9 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(claude[claude.index("--mcp-config") + 1], '{"mcpServers":{}}')
         self.assertIn("--strict-mcp-config", claude)
         codex = runner.command("codex", "build", self.root)
-        self.assertEqual(codex.count("--disable"), 3)
+        # Every feature that acts outside the sandbox (Council's runner switched off only three).
+        self.assertEqual({codex[i + 1] for i, a in enumerate(codex) if a == "--disable"},
+                         set(runner.P.CODEX_OFF_FEATURES))
         self.assertIn("notify=[]", codex)
 
     def test_staged_rename_lists_old_path_as_deleted(self):
@@ -487,7 +489,9 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(record["disabled_mcp_servers"], ["github"])
         self.assertIn("mcp_servers.github.enabled=false", argv)
         self.assertNotIn("mcp_servers.off.enabled=false", argv)
-        self.assertEqual(argv.count("--disable"), 3)
+        # Every feature that acts outside the sandbox (Council's runner switched off only three).
+        self.assertEqual({argv[i + 1] for i, a in enumerate(argv) if a == "--disable"},
+                         set(runner.P.CODEX_OFF_FEATURES))
 
     def test_codex_review_fails_closed_when_mcp_listing_is_unusable(self):
         for listing in ("not json", json.dumps([{"name": "bad name; rm", "enabled": True}])):
