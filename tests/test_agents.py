@@ -125,6 +125,47 @@ class ContextTests(AgentCase):
         self.assertNotIn("api.py", [r["path"] for r in data["context"]["related"]])
 
 
+class ViewerTests(AgentCase):
+    def test_table_and_scenario_results_appear_in_the_room(self):
+        watch = T.load("watch")
+        code, out = self.run_table("--no-cross-exam", "--room", "pr-12")
+        self.assertEqual(code, 0, out)
+        with patch.dict(os.environ, {"FAKE_ANSWER_CODEX": scenario_json([ADMIN_ROW]),
+                                     "FAKE_ANSWER_GEMINI": scenario_json([ENV_ROW]),
+                                     "FAKE_ANSWER_CLAUDE": scenario_json([ENV_ROW])}):
+            code, scen = self.main("scenarios", "--host", "claude", "--repo", str(self.repo), "--base", "HEAD",
+                                   "--seats", "codex,gemini,claude", "--room", "pr-12")
+        self.assertEqual(code, 0, scen)
+        with patch.object(watch, "ROOT", self.home / "rooms"):
+            folder = watch.room_folder("pr-12")
+            self.assertIsNotNone(folder)
+            texts = [i["text"] for i in watch.room_state(folder)["items"] if i.get("table")]
+            self.assertTrue(any("Round Table result" in t and "issue(s)" in t for t in texts), texts)
+            self.assertTrue(any("test scenarios" in t and "cross-tenant" in t for t in texts), texts)
+            # A link to anything outside the Round Table home is never followed.
+            outside = Path(self.tmp.name) / "elsewhere"
+            outside.mkdir()
+            (outside / "table.json").write_text(json.dumps({"issues": [], "seats": [], "rejected": []}))
+            (folder / "tables" / "evil.txt").write_text(str(outside))
+            self.assertEqual(len([i for i in watch.room_state(folder)["items"] if i.get("table")]), 2)
+
+
+class GateTests(AgentCase):
+    def test_gate_fails_only_on_serious_confident_unrejected_issues(self):
+        code, out = self.run_table()           # SQL injection: critical, confirmed on cross-exam -> high
+        run = out["run"]
+        code, res = self.main("gate", "--run", run, "--fail-on", "high", "--min-confidence", "high")
+        self.assertEqual(code, 1)
+        self.assertIn("SQL injection", res["error"])
+        self.assertEqual(self.main("gate", "--run", run, "--fail-on", "none")[0], 0)
+        self.assertEqual(self.main("gate", "--run", run, "--fail-on", "critical", "--min-confidence", "high")[0], 1)
+        data = json.loads((Path(run) / "table.json").read_text())
+        for issue in data["issues"]:
+            self.main("dispose", "--run", run, "--id", issue["id"], "--verdict", "reject")
+        self.assertEqual(self.main("gate", "--run", run, "--fail-on", "low", "--min-confidence", "low")[0], 0,
+                         "rejected issues never block")
+
+
 class MemoryTests(AgentCase):
     def test_rejection_with_note_suppresses_the_same_single_family_finding_next_time(self):
         code, out = self.run_table("--no-cross-exam")

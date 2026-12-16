@@ -1,0 +1,145 @@
+name: Round Table review
+description: >
+  Several model families review a pull request blind and in parallel. Findings are anchored to the
+  code, merged, cross-examined, posted as one PR review comment and written to the job summary.
+  Optionally fails the job on serious, high-confidence issues.
+author: Christopher Harley
+branding:
+  icon: users
+  color: orange
+
+inputs:
+  seats:
+    description: "Comma-separated families: claude, codex. (Gemini via Antigravity has no headless CI install yet.)"
+    default: claude,codex
+  base:
+    description: Git ref or SHA to diff against. Default is the pull request's base commit.
+    default: ""
+  fail-on:
+    description: "none, critical, high, medium or low: fail when an issue this severe or worse is found..."
+    default: none
+  min-confidence:
+    description: "...at this confidence or better: high, medium or low."
+    default: high
+  publish:
+    description: "github (one PR review, COMMENT only), or none."
+    default: github
+  publish-min-confidence:
+    description: Lowest confidence posted to the PR.
+    default: medium
+  memory:
+    description: "true keeps the repository's review memory between runs with actions/cache."
+    default: "true"
+  context:
+    description: Optional path to a file with a few lines on what the change is for.
+    default: ""
+  timeout:
+    description: Seconds per reviewer.
+    default: "900"
+  github-token:
+    description: Token used to post the review. Needs pull-requests write.
+    default: ${{ github.token }}
+
+outputs:
+  run:
+    description: Folder holding table.json, report.md and report.sarif.
+    value: ${{ steps.review.outputs.run }}
+  issues:
+    description: Number of issues found.
+    value: ${{ steps.review.outputs.issues }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install the model CLIs
+      shell: bash
+      env:
+        SEATS: ${{ inputs.seats }}
+      run: |
+        set -euo pipefail
+        pkgs=()
+        [[ ",$SEATS," == *",claude,"* ]] && pkgs+=("@anthropic-ai/claude-code")
+        [[ ",$SEATS," == *",codex,"* ]] && pkgs+=("@openai/codex")
+        if [[ ",$SEATS," == *",gemini,"* ]]; then
+          echo "::error::The gemini seat needs Antigravity (agy), which has no headless CI install. Use claude,codex."
+          exit 1
+        fi
+        npm install -g --no-fund --no-audit "${pkgs[@]}"
+
+    - name: Restore review memory
+      if: inputs.memory == 'true'
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/roundtable/memory
+        key: roundtable-memory-${{ github.repository }}-${{ github.run_id }}
+        restore-keys: roundtable-memory-${{ github.repository }}-
+
+    - name: Review
+      id: review
+      shell: bash
+      env:
+        ROUNDTABLE_HOME: ${{ runner.temp }}/roundtable
+        ROUNDTABLE_PROBE_TTL: "0"
+        SEATS: ${{ inputs.seats }}
+        BASE: ${{ inputs.base || github.event.pull_request.base.sha }}
+        CONTEXT_FILE: ${{ inputs.context }}
+        TIMEOUT: ${{ inputs.timeout }}
+        MEMORY: ${{ inputs.memory }}
+        SCRIPTS: ${{ github.action_path }}/skills/round-table/scripts
+      run: |
+        set -euo pipefail
+        if [[ ",$SEATS," == *",codex,"* ]]; then
+          # Codex reads its key from its own login store; the key never appears on a command line.
+          printenv OPENAI_API_KEY | codex login --with-api-key >/dev/null
+        fi
+        if [[ -z "$BASE" ]]; then echo "::error::No base: run on pull_request or set the base input."; exit 1; fi
+        git cat-file -e "$BASE^{commit}" 2>/dev/null || {
+          echo "::error::Base $BASE is not in the checkout. Use actions/checkout with fetch-depth: 0."; exit 1; }
+        args=(review --repo "$GITHUB_WORKSPACE" --base "$BASE" --seats "$SEATS" --timeout "$TIMEOUT")
+        [[ -n "$CONTEXT_FILE" ]] && args+=(--context "$CONTEXT_FILE")
+        [[ "$MEMORY" != "true" ]] && args+=(--no-memory)
+        set +e
+        python "$SCRIPTS/table.py" "${args[@]}" > "$RUNNER_TEMP/rt-review.json"
+        code=$?
+        set -e
+        cat "$RUNNER_TEMP/rt-review.json"
+        if [[ $code -ne 0 ]]; then
+          echo "::error::Round Table failed: $(python -c 'import json,sys; print(json.load(open(sys.argv[1])).get("error",""))' "$RUNNER_TEMP/rt-review.json")"
+          exit $code
+        fi
+        run=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["run"])' "$RUNNER_TEMP/rt-review.json")
+        issues=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["issues"])' "$RUNNER_TEMP/rt-review.json")
+        echo "run=$run" >> "$GITHUB_OUTPUT"
+        echo "issues=$issues" >> "$GITHUB_OUTPUT"
+        cat "$run/report.md" >> "$GITHUB_STEP_SUMMARY"
+        python "$SCRIPTS/table.py" publish --run "$run" --to sarif --min-confidence low > /dev/null
+
+    - name: Post the review
+      if: inputs.publish == 'github' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        ROUNDTABLE_HOME: ${{ runner.temp }}/roundtable
+        RUN: ${{ steps.review.outputs.run }}
+        MIN_CONF: ${{ inputs.publish-min-confidence }}
+        PR: ${{ github.event.pull_request.number }}
+        SCRIPTS: ${{ github.action_path }}/skills/round-table/scripts
+      run: |
+        set -euo pipefail
+        python "$SCRIPTS/table.py" publish --run "$RUN" --to github --pr "$PR" \
+          --github-repo "$GITHUB_REPOSITORY" --min-confidence "$MIN_CONF" --yes
+
+    - name: Gate
+      if: inputs.fail-on != 'none'
+      shell: bash
+      env:
+        ROUNDTABLE_HOME: ${{ runner.temp }}/roundtable
+        RUN: ${{ steps.review.outputs.run }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        MIN_CONF: ${{ inputs.min-confidence }}
+        SCRIPTS: ${{ github.action_path }}/skills/round-table/scripts
+      run: python "$SCRIPTS/table.py" gate --run "$RUN" --fail-on "$FAIL_ON" --min-confidence "$MIN_CONF"

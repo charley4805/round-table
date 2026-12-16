@@ -424,6 +424,44 @@ def start_challenge(folder, target, token, concern):
     return True
 
 
+def table_items(folder):
+    """Finished table and scenario runs linked to this room, as one result message each.
+
+    A link is only followed to a run under the Round Table home (the parent of the rooms root).
+    """
+    import connectors  # noqa: E402  (only needed when a room holds table runs)
+    home = ROOT.parent
+    items = []
+    for link in sorted((folder / "tables").glob("*.txt")):
+        text = (read_text(link, 2000) or "").strip()
+        if not text or "\x00" in text:
+            continue
+        run = Path(text)
+        if not inside(run, home):
+            continue
+        table, scen = read_json(run / "table.json"), read_json(run / "scenarios.json")
+        if isinstance(table, dict) and isinstance(table.get("issues"), list):
+            body = "**Round Table result**\n\n" + connectors.room_summary(table)
+            if table.get("suppressed"):
+                body += f"\nSet aside by memory: {len(table['suppressed'])}."
+            disputed = [i for i in table["issues"] if i.get("confidence") == "disputed"]
+            if disputed:
+                body += "\nDisputed: " + "; ".join(f"{i['id']} {i['title']}" for i in disputed[:5])
+            items.append({"type": "host", "key": "table-" + run.name, "at": mtime(run / "table.json"),
+                          "text": body + f"\n\nReport: `{run / 'report.md'}`", "table": True})
+        elif isinstance(scen, dict) and isinstance(scen.get("scenarios"), list):
+            rows = scen["scenarios"]
+            failing = [s for s in rows if (s.get("run") or {}).get("status") in ("failed", "timeout")]
+            body = (f"**Round Table test scenarios**\n\n{len(rows)} new scenario(s) from {', '.join(scen['seats'])}; "
+                    f"{len(scen.get('covered') or [])} likely covered already.")
+            body += "".join(f"\n- **{s['id']}** {s['risk']} · {s['category']} · {s['title']}" for s in rows[:6])
+            if failing:
+                body += "\n\nFailing on the current code: " + ", ".join(s["id"] for s in failing)
+            items.append({"type": "host", "key": "scen-" + run.name, "at": mtime(run / "scenarios.json"),
+                          "text": body + f"\n\nReport: `{run / 'scenarios.md'}`", "table": True})
+    return items
+
+
 def room_state(folder):
     about = read_json(folder / "room.json") or {}
     items, seats = [], []
@@ -436,6 +474,7 @@ def room_state(folder):
     if not is_run(folder):
         for message in folder.glob("host-*.md"):
             items.append({"type": "host", "key": message.name, "at": mtime(message), "text": read_text(message)})
+        items += table_items(folder)
     for item in items:
         target = challenge_target(item, about.get("host"))
         if target:
@@ -463,7 +502,7 @@ def room_state(folder):
 def stamp(folder):
     """A cheap fingerprint of a room, so the page only redraws when something changed."""
     total, live = 0, ""
-    places = [folder, folder / "inbox", folder / "inbox" / "seen", folder / "runs"]
+    places = [folder, folder / "inbox", folder / "inbox" / "seen", folder / "runs", folder / "tables"]
     for job in challenge_jobs(folder):
         places.append(job)
         live += "1" if round_running(job, "watch.pid") else "0"

@@ -448,6 +448,8 @@ def review(args) -> dict:
     import connectors     # noqa: E402  (kept local: connectors import table for the report shape)
     report = connectors.markdown(table)
     secure.private_write(run_root / "report.md", report)
+    if args.room:
+        link_room(args.room, run_root, args.host)
     summary_file = run_root / "room-summary.md"     # the host posts it with --say after adjudicating
     summary_file.write_text(connectors.room_summary(table), encoding="utf-8")
     counts = {s: sum(1 for i in issues if i["severity"] == s) for s in F.SEVERITIES}
@@ -460,6 +462,16 @@ def review(args) -> dict:
             "failed_reviewers": [f"{r['seat']} p{r['part']}: {r.get('error') or r.get('parse_error')}"
                                  for r in reviews if r not in working],
             "same_family": args.host in seats, "room_summary": str(summary_file), "user_notes": notes or None}
+
+
+def link_room(room: str, run_root: Path, host: str | None) -> None:
+    """Show this run's result in the room's live view (watch.py reads tables/*.txt)."""
+    folder = plan_runner.room_folder(room)
+    (folder / "tables").mkdir(parents=True, exist_ok=True)
+    if not (folder / "room.json").is_file():
+        plan_runner.save(folder / "room.json", {"name": room, "created": datetime.now().isoformat(timespec="seconds"),
+                                                 "host": host})
+    (folder / "tables" / f"{run_root.name}.txt").write_text(str(run_root), encoding="utf-8")
 
 
 # ---------------------------------------------------------------- learning
@@ -540,6 +552,24 @@ def scenarios_cmd(args) -> dict:
         raise TableError(str(e))
 
 
+def gate(args) -> dict:
+    """For CI: fail when an issue at or above --fail-on is at or above --min-confidence and not rejected."""
+    _folder, data = load_table(args.run)
+    if args.fail_on == "none":
+        return {"ok": True, "blocking": []}
+    conf_rank = {"high": 0, "medium": 1, "low": 2}
+    blocking = [i for i in data["issues"]
+                if F.SEVERITY_RANK[i["severity"]] <= F.SEVERITY_RANK[args.fail_on]
+                and i.get("confidence") in conf_rank and conf_rank[i["confidence"]] <= conf_rank[args.min_confidence]
+                and (data.get("dispositions", {}).get(i["id"]) or {}).get("verdict") != "reject"]
+    rows = [f"{i['id']} {i['severity']} {i['title']} ({i['path']}:{i.get('line_start')})" for i in blocking]
+    if blocking:
+        return {"ok": False, "blocking": rows,
+                "error": f"{len(blocking)} {args.fail_on}-or-worse issue(s) at {args.min_confidence} confidence or "
+                         "better: " + "; ".join(rows[:10])}
+    return {"ok": True, "blocking": []}
+
+
 def publish(args) -> dict:
     import connectors  # noqa: E402
     folder, data = load_table(args.run)
@@ -614,6 +644,10 @@ def build_parser():
     d.add_argument("--verdict", required=True, choices=("accept", "reject"))
     d.add_argument("--note")
     sub.add_parser("stats", help="per-model precision from recorded dispositions")
+    g = sub.add_parser("gate", help="CI: exit non-zero on serious, confident issues")
+    g.add_argument("--run", required=True)
+    g.add_argument("--fail-on", default="high", choices=("none", *F.SEVERITIES))
+    g.add_argument("--min-confidence", default="high", choices=("high", "medium", "low"))
     p = sub.add_parser("publish", help="send a run's issues somewhere")
     p.add_argument("--run", required=True)
     p.add_argument("--to", required=True)
@@ -652,6 +686,8 @@ def main(argv=None) -> int:
             out = dispose(args)
         elif args.cmd == "stats":
             out = stats(args)
+        elif args.cmd == "gate":
+            out = gate(args)
         elif args.cmd == "memory":
             out = memory_cmd(args)
         elif args.cmd == "scenarios":

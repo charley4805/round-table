@@ -317,6 +317,8 @@ def run(args, table) -> dict:
            "covered": [s for s in merged if not s["novel"]], "dispositions": {}}
     secure.private_write(run_root / "scenarios.json", secure.dumps(out))
     secure.private_write(run_root / "scenarios.md", markdown(out))
+    if args.room:
+        table.link_room(args.room, run_root, args.host)
     failing = [s for s in novel if (s.get("run") or {}).get("status") in ("failed", "timeout")]
     return {"ok": True, "run": str(run_root), "report": str(run_root / "scenarios.md"), "scenarios": len(novel),
             "already_covered": len(out["covered"]), "tests_written": sum(1 for s in novel if s.get("test_file")),

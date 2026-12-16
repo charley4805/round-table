@@ -1,0 +1,50 @@
+# Copy to .github/workflows/round-table.yml in the repository you want reviewed.
+#
+# Keys: add ANTHROPIC_API_KEY and OPENAI_API_KEY under Settings → Secrets and variables → Actions.
+# They are passed only to the Round Table step, never written to disk by Round Table, and never
+# shown on a command line (Codex receives its key through `codex login --with-api-key` on stdin).
+#
+# Trigger: `pull_request`, not `pull_request_target`. A pull request from a fork then gets no
+# secrets and the review is skipped, which is what you want: `pull_request_target` would hand your
+# API keys to a job that reads untrusted code, and the reviewers read every file in the change.
+name: Round Table
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: round-table-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0              # the base commit must be present to diff against it
+          persist-credentials: false  # reviewers never need the checkout token
+
+      - id: rt
+        uses: charley4805/round-table@main   # pin to a commit SHA once you have reviewed it
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        with:
+          seats: claude,codex
+          fail-on: high              # fail the check on a high or critical issue...
+          min-confidence: high       # ...that two families found or cross-exam confirmed
+
+      - if: always() && steps.rt.outputs.run != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: ${{ steps.rt.outputs.run }}/report.sarif
+          category: round-table
+        continue-on-error: true      # needs code scanning enabled (GitHub Advanced Security on private repos)

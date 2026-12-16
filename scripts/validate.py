@@ -52,6 +52,17 @@ def validate(root=ROOT):
                   "hanken600.woff2", "hanken800.woff2", "hanken.txt", "simple-icons.txt"):
         if not (root / "skills/round-table/scripts/watch" / asset).is_file():
             errors.append(f"Missing Round Table Live asset {asset}")
+    for name in ("action.yml", "examples/round-table-pr.yml"):
+        try:
+            data = yaml.safe_load((root / name).read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                errors.append(f"{name}: not a YAML mapping")
+            elif name == "action.yml" and data.get("runs", {}).get("using") != "composite":
+                errors.append("action.yml: must be a composite action")
+            elif name != "action.yml" and "pull_request_target" in str(data.get("on", data.get(True, ""))):
+                errors.append(f"{name}: never use pull_request_target with secrets and untrusted code")
+        except (OSError, yaml.YAMLError) as exc:
+            errors.append(f"{name}: {exc}")
     for image in re.findall(r'(?:src|srcset)="(assets/[^"]+)"', (root / "README.md").read_text(encoding="utf-8")):
         if not (root / image).is_file():
             errors.append(f"README.md: missing image {image}")
