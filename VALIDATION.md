@@ -28,6 +28,10 @@
 
 `ask.py --check` found all three fake CLIs working; `table.py review --room smoke` through the real command line produced 2 issues (one merged from codex + gemini at high confidence, one critical refuted on cross-exam and shown as disputed), discarded 1 invented finding, and wrote `table.json`/`report.md` as 0600 in a 0700 run folder; `publish --to sarif` wrote a valid SARIF file.
 
+## Windows (2026-12-16, Windows 11, Python 3.12.3)
+
+First run of the suite on Windows: 214 of 217 passed. Two failures were a real bug: `--test-cmd` was split with POSIX `shlex`, which drops backslashes, so `C:\...\python.exe {file}` could never start. It is now split without escapes on Windows (`scenarios.split_cmd`, regression tests in `SplitCmdTests`). The third was a test-harness race: the fake CLIs append to one log in parallel, and Windows appends are not atomic; the fake now locks the log. After the fixes the full suite passes on Windows.
+
 ## Not yet verified live
 
 These depend on real CLI behavior that fake CLIs cannot prove. Run each once on a current install before relying on it:
@@ -51,5 +55,6 @@ Record results here with CLI versions and dates.
 - **Signed notes vs a guest with a shell.** A guest given `--allow shell` or `--own` runs commands as the user and could read the signing key. Those setups already require the user's explicit OK.
 - **Memory poisoning.** An issue's title (model-written) can enter memory once a person disposes of it. It is capped, secret-scanned and presented as data, but read memory entries before trusting suppressions (`memory list`).
 - **Running generated tests.** With `--runner codex` (default) tests run inside Codex's sandbox. With `--runner local` they run with your user's permissions; the environment is stripped, but the network and the filesystem outside the scratch copy are not sandboxed. Either way Codex can read outside the scratch copy.
+- **Codex test runner on Windows (unverified).** The commands handed to Codex are quoted for a POSIX shell (`shlex.join`). Codex on Windows runs them in PowerShell, where a single-quoted path (`'C:\Py\python.exe' file`) does not run, so those results would come back `not_run`. A test command without backslash paths (`python -m pytest -q {file}`) needs no quoting; otherwise use `--runner local`.
 - **CI keys in the review step.** Both API keys are in the review step's environment, so the guest CLIs inherit them (they need their own). Codex's shell does not (core env only); Claude reviewers have no shell.
 - **Prompt injection.** Reviewers are told to treat repository text as data, and have no network, connectors or write access in a review, but a reviewer can still be misled into a wrong verdict. Anchoring, agreement and cross-examination reduce, not remove, that risk; the host adjudicates.

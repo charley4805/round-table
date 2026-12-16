@@ -200,6 +200,18 @@ def place_test(scratch: Path, s: dict, n: int) -> Path:
     return target
 
 
+def split_cmd(cmd: str, nt: bool | None = None) -> list[str]:
+    """Split --test-cmd into argv. POSIX shlex eats backslashes, which turns a Windows path such as
+    C:\\Python\\python.exe into C:Pythonpython.exe, so on Windows split without escapes and drop
+    the quotes around a quoted part ("C:\\Program Files\\...")."""
+    if not (os.name == "nt" if nt is None else nt):
+        return shlex.split(cmd)
+    lexer = shlex.shlex(cmd, posix=True)
+    lexer.whitespace_split = True
+    lexer.escape = ""                      # backslash is a path separator here, not an escape
+    return list(lexer)
+
+
 def run_one(cmd_template: list[str], scratch: Path, test: Path, timeout: int) -> dict:
     rel = test.relative_to(scratch).as_posix()
     argv = [part.replace("{file}", rel) for part in cmd_template]
@@ -319,7 +331,7 @@ def run(args, table) -> dict:
             f"{h['file']}:{h['line']} {h['kind']}" for h in hits[:8]))
     if args.run_tests and not (args.yes and args.test_cmd):
         raise ScenarioError("--run-tests runs model-written code on this machine; it needs --test-cmd and --yes")
-    cmd_template = shlex.split(args.test_cmd) if args.test_cmd else []
+    cmd_template = split_cmd(args.test_cmd) if args.test_cmd else []
     if cmd_template and not any("{file}" in p for p in cmd_template):
         raise ScenarioError("--test-cmd must contain {file}, e.g. \"python -m pytest -q {file}\"")
 

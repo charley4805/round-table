@@ -237,6 +237,23 @@ class MemoryTests(AgentCase):
         self.assertEqual(len(M.load(self.home, self.repo)["entries"]), M.MAX_ENTRIES)
 
 
+class SplitCmdTests(unittest.TestCase):
+    """--test-cmd with a Windows path must keep its backslashes (POSIX shlex turned
+    C:\\Py\\python.exe into C:Pypython.exe, so no generated test could start on Windows)."""
+
+    def test_windows_paths_keep_backslashes(self):
+        self.assertEqual(S.split_cmd(r"C:\Py\python.exe -m pytest -q {file}", nt=True),
+                         [r"C:\Py\python.exe", "-m", "pytest", "-q", "{file}"])
+
+    def test_windows_quoted_path_with_spaces(self):
+        self.assertEqual(S.split_cmd(r'"C:\Program Files\Py\python.exe" {file}', nt=True),
+                         [r"C:\Program Files\Py\python.exe", "{file}"])
+
+    def test_posix_split_unchanged(self):
+        self.assertEqual(S.split_cmd(r"python -c 'print(1)' a\ b {file}", nt=False),
+                         ["python", "-c", "print(1)", "a b", "{file}"])
+
+
 class ScenarioTests(AgentCase):
     def run_scenarios(self, *extra, codex=None, gemini=None, claude=None):
         env = {"FAKE_ANSWER_CODEX": codex or scenario_json([ADMIN_ROW, COVERED_ROW]),

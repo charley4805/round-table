@@ -46,8 +46,22 @@ if gemini:
 else:
     brief = sys.stdin.read()
 log = Path(os.environ['FAKE_LOG'])
-with log.open('a') as f:
-    f.write(json.dumps({'seat': seat, 'argv': argv, 'cross': '# Cross-examination' in brief}) + '\n')
+record = (json.dumps({'seat': seat, 'argv': argv, 'cross': '# Cross-examination' in brief}) + '\n').encode()
+with log.open('ab') as f:   # seats run in parallel; Windows appends are not atomic, so lock while writing
+    if os.name == 'nt':
+        import msvcrt
+        while True:
+            try:
+                f.seek(0); msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1); break
+            except OSError:
+                pass
+        try:
+            f.write(record); f.flush()
+        finally:
+            f.seek(0); msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(f, fcntl.LOCK_EX); f.write(record); f.flush()
 kind = 'CROSS' if '# Cross-examination' in brief else 'ANSWER'
 answer = os.environ.get(f'FAKE_{kind}_{seat.upper()}', 'no json here')
 session = '11111111-1111-4111-8111-111111111111'
