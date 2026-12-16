@@ -16,7 +16,7 @@ import test_runner  # noqa: E402
 P = test_runner.runner.P
 SEATS = ("codex", "claude", "gemini")
 CLOSED = {"network": False, "mcp": False, "hooks": False, "writes": False, "commands": False,
-          "outside_sandbox_features": []}
+          "outside_sandbox_features": [], "env_inherited": False}
 
 
 # Pinned here, not read from providers.py, so shrinking the policy fails this test.
@@ -79,6 +79,7 @@ class RunnerReviews(unittest.TestCase):
         argv, _ = self.launched(path, "codex")
         profile = P.profile("codex", argv)
         self.assertEqual(closed(profile, "codex", argv).get("left_on"), None)
+        self.assertTrue(profile["env_inherited"], "builds keep the user's environment for their proof commands")
         self.assertFalse(profile["network"])
         self.assertFalse(profile["hooks"])
 

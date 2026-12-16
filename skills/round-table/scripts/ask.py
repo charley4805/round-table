@@ -266,7 +266,7 @@ def codex_round(a, meta, n, files):
         # A read round, or a locked write round. The sandbox only governs shell commands; without
         # this a "read-only" guest still holds the user's connectors, MCP servers and hooks. Checked
         # live on 0.169.0: with these switches its tool list shows none of them.
-        cmd += ["--ignore-user-config", "--ignore-rules"] + P.codex_feature_flags()
+        cmd += ["--ignore-user-config", "--ignore-rules"] + P.codex_feature_flags() + P.codex_core_env()
         if cfg.get("service_tier"):
             cmd += ["-c", f"service_tier={toml(cfg['service_tier'])}"]
         win = (cfg.get("windows") or {}).get("sandbox") if isinstance(cfg.get("windows"), dict) else None

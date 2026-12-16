@@ -632,6 +632,9 @@ def build_parser():
     t.add_argument("--test-cmd", help='command to run one test, with {file}, e.g. "python -m pytest -q {file}"')
     t.add_argument("--run-tests", action="store_true", help="run the skeletons in a scratch copy (needs --yes)")
     t.add_argument("--test-timeout", type=int, default=120)
+    t.add_argument("--runner", choices=("codex", "local"), default="codex",
+                   help="codex (default): inside Codex's sandbox, no network, writes only in the scratch copy; "
+                        "local: directly on this machine with a stripped environment")
     t.add_argument("--yes", action="store_true", help="confirm running model-written tests on this machine")
     sd = sub.add_parser("scenario-dispose", help="record whether a scenario found a real bug")
     sd.add_argument("--run", required=True)

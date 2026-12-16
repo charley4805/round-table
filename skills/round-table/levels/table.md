@@ -66,7 +66,9 @@ python SCRIPTS/table.py scenario-dispose --run <run> --id S-004 --verdict bug|ba
 - Every family designs scenarios **blind**, with the same context and its own memory notes, aiming at what an ordinary suite misses: cross-tenant access, role confusion, boundaries, concurrency and retries, partial failure, hostile input, prompt injection, data integrity, regressions in callers.
 - Duplicates merge (`found_by`). Scenarios whose terms already appear in an existing test are set aside as *likely covered*.
 - Output: `scenarios.md` in the team's format (**Scenario → Preconditions → Steps/Input → Expected Result**), a Gherkin block for each, and a test skeleton per scenario under the run's `tests/` folder. Nothing is written into the repository.
-- **Running the skeletons executes model-written code on this machine.** It happens only with `--run-tests --yes` and a `--test-cmd` holding `{file}`, in a scratch copy of the repo (deleted afterwards), with an environment stripped to `PATH`/`HOME`/`LANG` (no tokens or keys), a timeout and its own process group. The network is not blocked. Ask the user before you pass `--yes`.
+- **Running the skeletons executes model-written code.** It happens only with `--run-tests --yes` and a `--test-cmd` holding `{file}`, always in a scratch copy of the repo that is deleted afterwards. Ask the user before you pass `--yes`.
+  - `--runner codex` (default): a locked Codex write round runs the commands inside Codex's sandbox: no network, writes only in the scratch copy, a shell environment with core variables only (no keys or tokens). Pass/fail is read from the Codex CLI's own event log and counts only for commands that match the ones given exactly; anything else the guest ran is listed in the report and ignored.
+  - `--runner local`: run directly on this machine with an environment stripped to `PATH`/`HOME`/`LANG`, a timeout and its own process group. The network and files outside the scratch copy are **not** sandboxed. Use it only where Codex is not installed.
 - A failing skeleton is a lead, not a verdict: it may be a real defect or a wrong test. Check it, then `scenario-dispose` it: `bug` teaches memory to prioritize that kind of scenario; `bad-test` with a note becomes a lesson for the family that wrote it.
 
 ## Then you adjudicate
@@ -95,6 +97,10 @@ python SCRIPTS/table.py publish --run <run> --to <saved connector name> [--yes]
 - **GitHub** uses the `gh` CLI's sign-in. Issues on lines inside the diff become inline comments; the rest go in the review body. The review is a `COMMENT`, never an approval or a request for changes.
 - **Jira** reads `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN` from the environment. Each ticket carries a fingerprint label, so publishing twice does not file twice. If you have an Atlassian connector, you may instead create the tickets through it from `publish --to json`.
 - **Anything else** (Slack, Linear, Teams, a ticketing script): save a connector under `"connectors"` in `~/.roundtable/config.json`. A `webhook` takes `url_env` (the *name* of the variable holding the URL) and `format` (`slack` or `json`); a `command` takes `argv` (run without a shell, issues as JSON on stdin). Credentials are never stored in the config.
+
+## In CI
+
+`action.yml` at the repository root is a GitHub Action that runs the table on every pull request. Copy [examples/round-table-pr.yml](../../../examples/round-table-pr.yml) into the reviewed repository's `.github/workflows/`. Keys come from Actions secrets (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) on the calling step; Codex receives its key through `codex login --with-api-key` on stdin. The action writes the report to the job summary, posts one `COMMENT` review, produces SARIF, keeps memory with `actions/cache`, and with `fail-on` runs `table.py gate`, which exits non-zero on a serious, confident issue nobody rejected. Seats in CI: `claude` and `codex`; Antigravity has no headless install. Use `pull_request`, never `pull_request_target`: the reviewers read the pull request's files, and `pull_request_target` would give a fork's code your keys.
 
 ## Costs and limits
 

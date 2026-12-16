@@ -59,6 +59,7 @@ Three agents support the table:
 | Notes from the live viewer | HMAC-signed; unsigned inbox files are delivered as **untrusted**, never as user instructions | Any file in the inbox was a user message |
 | Viewer reads (`GET /api/*`) | Token required | Open to any local process |
 | Records on disk | `~/.roundtable` and every run folder `0700`, files `0600`; retention purge (30 days default) | Run folders `0755`, kept forever |
+| Guest launch flags | One shared policy for both runners (`providers.py`) with a contract test over every read path; all six Codex outside-sandbox features off; guest shells get core env only | Two runners drifted; plan-bound Codex runs left `multi_agent`, `computer_use`, `browser_use` on |
 | Reviewer file paths | Resolved inside the repo only (symlinks included); never read outside | n/a |
 | Publishing | Dry run by default; credentials from env only; https only; idempotent Jira | n/a |
 
@@ -92,6 +93,10 @@ cp -R round-table/skills/round-table ~/.agents/skills/
 python skills/round-table/scripts/ask.py --check --host claude
 python skills/round-table/scripts/table.py review --host claude --repo . --base main
 ```
+
+## CI
+
+`action.yml` makes the repo a GitHub Action. Copy `examples/round-table-pr.yml` into the reviewed repo's `.github/workflows/`, add `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` as Actions secrets, and every pull request gets a Round Table review comment, a job-summary report, SARIF, and (with `fail-on`) a failing check on serious, confident issues. CI is the only place Round Table needs API keys; on your machine it uses your signed-in CLIs.
 
 ## Connectors
 

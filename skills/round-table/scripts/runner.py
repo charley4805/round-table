@@ -419,6 +419,7 @@ def command(provider: str, mode: str, run_dir: Path, model=None, effort=None,
         # Reviews always; builds too unless the user chose to give builders their connectors (#43).
         args += P.codex_mcp_off(mcp_off)
         if review:
+            args += P.codex_core_env()
             args += ["--skip-git-repo-check", "--output-schema", str(run_dir / "schema.json")]
         if model:
             args += ["-m", model]

@@ -18,6 +18,10 @@
 | Context controller | Callers of a touched symbol are added (and unrelated files are not), even when the hunk header names no function; the repo map is cached by content (no re-analysis of unchanged files); every seat gets identical context; risky files lead the brief; ignored files are never added |
 | Memory agent | A rejection with a note sets aside the same single-family finding next run and reaches briefs framed as data; two families finding it overrides the old rejection; `--no-memory` disables it; an accept becomes a blind spot only for the families that missed it; secrets refused; store capped at 60; `evaluate` suspends an entry whose runs lost precision; memory file 0600 |
 | Test-case agent | Duplicates across families merge; a scenario an existing test covers is set aside (identifier splitting); report in Scenario/Preconditions/Steps/Expected format with Gherkin; running needs `--yes` and `{file}`; tests run in a scratch copy that is removed, the repo is untouched, and the environment is stripped (a test asserting no `SECRET_TOKEN` passes); a placed test cannot escape the scratch copy; a `bug` disposition prioritizes that category next time |
+| Shared policy (D) | Every read round (ask.py) and every plan review and inspection (runner.py), for all three families, checked for network, MCP, hooks, writes, Codex outside-sandbox features and Codex shell env; the required Codex feature set is pinned in the test, and deliberately shrinking the policy was confirmed to fail it |
+| Live view (E) | Table and scenario results appear in the room as result messages; a link to a run outside the Round Table home is ignored |
+| CI (F) | `table.py gate` fails on serious, confident issues and never on rejected ones; `action.yml` and the example workflow parse, the action is composite, the example never uses `pull_request_target`; every shell step passes `bash -n`; actionlint 1.7.12 is clean on the example |
+| Codex test runner (G) | Tests run in a locked, network-off Codex write round in the scratch copy; pass/fail comes from the CLI's event log; a guest that runs a different command gets `not_run`; extra commands are listed and ignored; the shell env excludes a planted secret |
 | Performance | Sign-in probes cached 10 minutes, forgotten on setup and recheck; inspection diff capped at 200,000 characters with an instruction to read the rest |
 
 ## End-to-end smoke (fake CLIs on PATH)
@@ -33,6 +37,8 @@ These depend on real CLI behavior that fake CLIs cannot prove. Run each once on 
 3. **Gemini `read_url(*)` deny in a read round.** Same rule as Council's plan-bound reviews (verified there on agy 1.5.21); now applied to `ask.py` read rounds too.
 4. **The table end to end** on a real pull request with all three CLIs signed in.
 5. **GitHub and Jira publishing** with `--yes` against a test PR and a sandbox Jira project.
+6. **Codex `shell_environment_policy.inherit="core"`** keeps keys out of its shell: run a read round that prints the environment.
+7. **The Action on a real pull request**, including `codex login --with-api-key` reading the key from stdin.
 
 Record results here with CLI versions and dates.
 
@@ -44,5 +50,6 @@ Record results here with CLI versions and dates.
 - **Secret scan is pattern-based.** It catches common credential shapes and assignments, not every secret. `.roundtableignore` is the reliable control for files that must never be sent.
 - **Signed notes vs a guest with a shell.** A guest given `--allow shell` or `--own` runs commands as the user and could read the signing key. Those setups already require the user's explicit OK.
 - **Memory poisoning.** An issue's title (model-written) can enter memory once a person disposes of it. It is capped, secret-scanned and presented as data, but read memory entries before trusting suppressions (`memory list`).
-- **Running generated tests.** `--run-tests` executes model-written code with your user's permissions; the environment is stripped, but the network and the filesystem outside the scratch copy are not sandboxed. A Codex-sandboxed runner is the planned hardening.
+- **Running generated tests.** With `--runner codex` (default) tests run inside Codex's sandbox. With `--runner local` they run with your user's permissions; the environment is stripped, but the network and the filesystem outside the scratch copy are not sandboxed. Either way Codex can read outside the scratch copy.
+- **CI keys in the review step.** Both API keys are in the review step's environment, so the guest CLIs inherit them (they need their own). Codex's shell does not (core env only); Claude reviewers have no shell.
 - **Prompt injection.** Reviewers are told to treat repository text as data, and have no network, connectors or write access in a review, but a reviewer can still be misled into a wrong verdict. Anchoring, agreement and cross-examination reduce, not remove, that risk; the host adjudicates.

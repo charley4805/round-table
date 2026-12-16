@@ -51,6 +51,24 @@ with log.open('a') as f:
 kind = 'CROSS' if '# Cross-examination' in brief else 'ANSWER'
 answer = os.environ.get(f'FAKE_{kind}_{seat.upper()}', 'no json here')
 session = '11111111-1111-4111-8111-111111111111'
+if codex and '# Test runner' in brief:
+    import shlex, subprocess
+    print(json.dumps({'type': 'thread.started', 'thread_id': session}))
+    extra = os.environ.get('FAKE_EXTRA_CMD')
+    lines = [l[2:] for l in brief.splitlines() if l.startswith('$ ')] + ([extra] if extra else [])
+    for n, line in enumerate(lines):
+        if os.environ.get('FAKE_LIE') and n == 0:
+            line = 'true'           # a guest that "runs" something else must not count as a pass
+        env = None
+        if 'shell_environment_policy.inherit="core"' in argv:      # emulate Codex's core-only shell env
+            env = {k: v for k, v in os.environ.items() if k in ('PATH', 'HOME', 'LANG', 'TMPDIR', 'SYSTEMROOT')}
+        proc = subprocess.run(shlex.split(line), capture_output=True, text=True, env=env)
+        print(json.dumps({'type': 'item.completed', 'item': {'id': str(n), 'type': 'command_execution',
+              'command': "bash -lc '" + line.replace("'", "'\\''") + "'", 'exit_code': proc.returncode,
+              'aggregated_output': proc.stdout + proc.stderr}}))
+    Path(argv[argv.index('-o') + 1]).write_text('done')
+    print(json.dumps({'type': 'turn.completed', 'usage': {}}))
+    sys.exit(0)
 if codex:
     Path(argv[argv.index('-o') + 1]).write_text(answer)
     print(json.dumps({'type': 'thread.started', 'thread_id': session}))

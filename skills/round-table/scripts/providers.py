@@ -18,6 +18,14 @@ CODEX_OFF_FEATURES = ("apps", "plugins", "hooks", "multi_agent", "computer_use",
 # The built-in web search: off unless research was asked for. `tools.web_search` is the older key.
 CODEX_WEB_OFF = ("-c", 'web_search="disabled"', "-c", "tools.web_search=false")
 
+# The guest's shell gets only core variables (PATH, HOME, ...), never the keys and tokens in the
+# environment Round Table was started with (in CI that includes the model API keys).
+CODEX_CORE_ENV = ("-c", 'shell_environment_policy.inherit="core"')
+
+
+def codex_core_env() -> list[str]:
+    return list(CODEX_CORE_ENV)
+
 
 def codex_feature_flags() -> list[str]:
     out = []
@@ -82,6 +90,7 @@ def profile(seat: str, argv: list[str], settings: dict | None = None) -> dict:
             "outside_sandbox_features": sorted(set(CODEX_OFF_FEATURES) - disabled),
             "hooks": "hooks" not in disabled,
             "writes": "read-only" not in argv and 'sandbox_mode="read-only"' not in argv,
+            "env_inherited": 'shell_environment_policy.inherit="core"' not in argv,
         }
     if seat == "claude":
         tools = argv[argv.index("--tools") + 1].split(",") if "--tools" in argv else ["*"]

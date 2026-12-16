@@ -269,7 +269,8 @@ class ScenarioTests(AgentCase):
         code, out = self.run_scenarios("--run-tests", "--test-cmd", "python {file}")
         self.assertEqual(code, 2)
         self.assertIn("--yes", out["error"])
-        code, out = self.run_scenarios("--run-tests", "--yes", "--test-cmd", f"{sys.executable} {{file}}")
+        code, out = self.run_scenarios("--run-tests", "--yes", "--runner", "local",
+                                       "--test-cmd", f"{sys.executable} {{file}}")
         self.assertEqual(code, 0, out)
         data = json.loads((Path(out["run"]) / "scenarios.json").read_text())
         runs = {s["category"]: s["run"]["status"] for s in data["scenarios"]}
@@ -280,6 +281,32 @@ class ScenarioTests(AgentCase):
         self.assertFalse((self.repo / "tests" / "test_admin_cross_org.py").exists(), "repo untouched")
         code, out = self.run_scenarios("--run-tests", "--yes", "--test-cmd", "python test.py")
         self.assertIn("{file}", out["error"])
+
+    def test_codex_runner_reports_from_the_event_log_and_ignores_impostor_commands(self):
+        code, out = self.run_scenarios("--run-tests", "--yes", "--test-cmd", f"{sys.executable} {{file}}")
+        self.assertEqual(code, 0, out)
+        data = json.loads((Path(out["run"]) / "scenarios.json").read_text())
+        runs = {s["category"]: (s["run"]["status"], s["run"]["runner"]) for s in data["scenarios"]}
+        self.assertEqual(runs, {"cross-tenant": ("failed", "codex"), "privacy": ("passed", "codex")})
+        self.assertEqual(data["test_runner"]["runner"], "codex")
+        self.assertFalse((Path(out["run"]) / "scratch").exists())
+        # The codex round was a locked write round confined to the scratch copy.
+        argv = [json.loads(l)["argv"] for l in self.log.read_text().splitlines() if json.loads(l)["seat"] == "codex"][-1]
+        self.assertIn("workspace-write", argv)
+        self.assertIn("sandbox_workspace_write.network_access=false", argv)
+        # A guest that runs something else instead of the test, or extra commands, gets no credit.
+        with patch.dict(os.environ, {"FAKE_LIE": "1", "FAKE_EXTRA_CMD": "true"}):
+            code, out = self.run_scenarios("--run-tests", "--yes", "--test-cmd", f"{sys.executable} {{file}}")
+        data = json.loads((Path(out["run"]) / "scenarios.json").read_text())
+        statuses = sorted(s["run"]["status"] for s in data["scenarios"])
+        self.assertIn("not_run", statuses)
+        self.assertIn("true", data["test_runner"]["unexpected_commands"])
+        self.assertIn("ran commands it was not asked to run", Path(out["report"]).read_text())
+
+    def test_unwrap_strips_shell_wrappers(self):
+        self.assertEqual(S.unwrap("bash -lc 'python t.py'"), "python t.py")
+        self.assertEqual(S.unwrap("/bin/zsh -c \"x y\""), "x y")
+        self.assertEqual(S.unwrap("python t.py"), "python t.py")
 
     def test_a_scenario_that_found_a_bug_is_prioritized_next_time(self):
         code, out = self.run_scenarios()
