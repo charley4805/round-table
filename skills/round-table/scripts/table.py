@@ -250,6 +250,25 @@ def choose_seats(args, config: dict) -> list[str]:
     return seats
 
 
+def deny_list(repo: Path, patterns: list[str]) -> list[str]:
+    """Every file or folder an ignore pattern covers, for the file tools that support read denials
+    (claude, gemini). A folder (`secrets/`) is denied as a whole: ask.py turns it into a rule that
+    covers everything beneath it. Nothing is truncated: a partial list would protect some ignored
+    files and not others."""
+    deny: list[str] = []
+    for pattern in patterns:
+        bare = pattern.strip().strip("/")
+        if not bare:
+            continue
+        found = repo.glob(bare) if "/" in bare or pattern.startswith("/") else repo.rglob(bare)
+        for match in found:
+            if ".git" in match.relative_to(repo).parts:
+                continue
+            if match.is_dir() or match.is_file():
+                deny.append(str(match))
+    return list(dict.fromkeys(deny))
+
+
 def round_args(seat: str, brief: Path, repo: Path, run_dir: Path, args, deny: list[str]) -> list[str]:
     argv = [seat, "--brief", str(brief), "--cwd", str(repo), "--run-dir", str(run_dir),
             "--timeout", str(args.timeout), "--label", "table"]
@@ -313,21 +332,21 @@ def review(args) -> dict:
                          "; ".join(f"{h['file']}:{h['line']} {h['kind']} ({h['preview']})" for h in hits[:8]) +
                          ". Remove them, add the files to .roundtableignore, or pass --allow-secrets after the "
                          "user confirms they are not real.")
-    deny = []
-    for pattern in secure.load_ignore(repo) + list(args.ignore or []):
-        # Ignored files are also denied to the file tools that support it (claude, gemini).
-        found = repo.glob(pattern.strip("/")) if "/" in pattern.strip("/") or pattern.startswith("/") \
-            else repo.rglob(pattern)
-        for n, match in enumerate(found):
-            if n >= 200:
-                break
-            if match.is_file() and ".git" not in match.relative_to(repo).parts:
-                deny.append(str(match))
+    deny = deny_list(repo, secure.load_ignore(repo) + list(args.ignore or []))
 
     seats = choose_seats(args, config)
     home = plan_runner.rt_home()
     # Context controller: riskiest changed files first, plus callers and shared risky surface.
     ctx = C.plan(repo, home, sc, lambda p: secure.ignored(p, ignore), max_related=args.related)
+    # The brief points every reviewer at the related files too, so they pass the same gate.
+    related_hits = secure.scan_files(repo, [r["path"] for r in ctx["related"]], ignore)
+    if related_hits and not args.allow_secrets:
+        raise TableError("the secret scan flagged related files the reviewers would be pointed at, so nothing "
+                         "was sent: " + "; ".join(f"{h['file']}:{h['line']} {h['kind']} ({h['preview']})"
+                                                  for h in related_hits[:8]) +
+                         ". Add them to .roundtableignore, lower --related, or pass --allow-secrets after the "
+                         "user confirms they are not real.")
+    hits += related_hits
     sc["files"] = ctx["order"]
     ctx_text = C.brief_section(ctx, repo)
     run_root = secure.private_dir(Path(args.out).resolve() if args.out else home / "tables" /
@@ -378,10 +397,16 @@ def review(args) -> dict:
                     f["anchor"] = "ignored"
                 (all_findings if f["anchor"] in F.USABLE_ANCHORS else rejected).append(f)
         reviews.append(entry)
+    # BLOCKED means the reviewer could not read what it needed: its findings still count, but it did
+    # not complete the review, so it is not a working reviewer and its part may be unreviewed.
+    for r in reviews:
+        if r.get("verdict") == "BLOCKED" and not r.get("parse_error"):
+            r["parse_error"] = "BLOCKED: " + ("; ".join(r.get("limitations") or []) or "could not complete the review")[:300]
     working = [r for r in reviews if r["ok"] and not r.get("parse_error")]
     if not working:
         raise TableError("no reviewer returned a usable review: " +
                          "; ".join(f"{r['seat']}: {r.get('error') or r.get('parse_error')}" for r in reviews))
+    incomplete_parts = sorted({r["part"] for r in reviews} - {r["part"] for r in working})
 
     # 5. Cluster across models.
     issues = F.cluster(all_findings)
@@ -435,6 +460,7 @@ def review(args) -> dict:
         "tool": "round-table", "version": 1, "created": datetime.now().isoformat(timespec="seconds"),
         "repo": repo.as_posix(), "scope": {k: v for k, v in sc.items() if k != "diffs"},
         "host": args.host, "seats": seats, "lens": args.lens, "parts": len(groups),
+        "incomplete_parts": incomplete_parts,
         "elapsed_seconds": round(time.time() - started, 1),
         "reviews": reviews, "cross_exams": exams, "issues": issues, "rejected": rejected,
         "suppressed": suppressed, "context": {k: ctx[k] for k in ("related", "omitted", "risk")},
@@ -458,6 +484,7 @@ def review(args) -> dict:
             "high_confidence": sum(1 for i in issues if i["confidence"] == "high"),
             "disputed": sum(1 for i in issues if i["confidence"] == "disputed"),
             "rejected_unanchored": len(rejected), "suppressed_known_non_issues": len(suppressed),
+            "incomplete_parts": incomplete_parts,
             "related_files": len(ctx["related"]), "memory_entries_used": len(set(memory_used)), "seats": seats,
             "failed_reviewers": [f"{r['seat']} p{r['part']}: {r.get('error') or r.get('parse_error')}"
                                  for r in reviews if r not in working],
@@ -557,6 +584,11 @@ def gate(args) -> dict:
     _folder, data = load_table(args.run)
     if args.fail_on == "none":
         return {"ok": True, "blocking": []}
+    if data.get("incomplete_parts"):
+        # Zero issues from a part nobody managed to review is not a clean result.
+        return {"ok": False, "blocking": [],
+                "error": f"no reviewer completed part(s) {data['incomplete_parts']} of {data.get('parts')}; "
+                         "the change was not fully reviewed"}
     conf_rank = {"high": 0, "medium": 1, "low": 2}
     blocking = [i for i in data["issues"]
                 if F.SEVERITY_RANK[i["severity"]] <= F.SEVERITY_RANK[args.fail_on]

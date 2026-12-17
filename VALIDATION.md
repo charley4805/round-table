@@ -32,6 +32,21 @@
 
 First run of the suite on Windows: 214 of 217 passed. Two failures were a real bug: `--test-cmd` was split with POSIX `shlex`, which drops backslashes, so `C:\...\python.exe {file}` could never start. It is now split without escapes on Windows (`scenarios.split_cmd`, regression tests in `SplitCmdTests`). The third was a test-harness race: the fake CLIs append to one log in parallel, and Windows appends are not atomic; the fake now locks the log. After the fixes the full suite passes on Windows.
 
+## Self-review fixes (2026-12-16)
+
+Round Table reviewed its own changes since the Council fork (`cca2c0c..HEAD`, claude + codex). The host checked all nine high-severity findings against the code, and all held. Each fix has a regression test that fails on the old code:
+
+| Finding | Fix | Test |
+|---|---|---|
+| Related (unchanged) files the brief points reviewers at were never secret-scanned | Scanned before any call, in the table and in scenarios | `test_a_secret_in_a_related_file_stops_the_table` |
+| The secret scan stopped at column 4000 of a line | Whole lines are scanned (the patterns are linear: a 2 MB adversarial line takes about 0.5 s) | `test_secret_scan_reads_the_whole_of_a_long_line` |
+| A folder in `.roundtableignore` (`secrets/`) produced no read denial | The folder is denied as a whole (`Read(<dir>/**)` for claude, the folder path for gemini); no 200-per-pattern cap | `test_an_ignored_folder_is_denied_as_a_whole` |
+| Same file and category on nearby lines merged two different defects into a false 2/2 | Merging needs shared wording (8% with the same category, 12% otherwise) | `test_different_defects_on_nearby_lines_stay_separate` |
+| A BLOCKED review with no findings counted as a completed review, and CI passed | BLOCKED is not a working review; parts nobody completed are recorded, shown in the report, and fail `gate` | `test_blocked_reviews_are_not_working_reviews`, `test_gate_fails_when_a_part_was_not_reviewed` |
+| The GitHub review summary listed filtered-out and rejected findings | Built from the selected issues only | `test_github_summary_lists_only_the_selected_issues` |
+| `scenarios.py` did not import on Python 3.10/3.11 (backslash in an f-string expression) | Rewritten; a test scans every script for 3.12-only f-string syntax | `test_no_backslash_inside_an_f_string_expression` |
+| The viewer page, which holds the API token, was served to any local GET | The printed address carries a launch key, traded for an HttpOnly, SameSite=Strict cookie | `test_the_page_holding_the_token_needs_the_launch_key` |
+
 ## Not yet verified live
 
 These depend on real CLI behavior that fake CLIs cannot prove. Run each once on a current install before relying on it:
@@ -43,10 +58,14 @@ These depend on real CLI behavior that fake CLIs cannot prove. Run each once on 
 5. **GitHub and Jira publishing** with `--yes` against a test PR and a sandbox Jira project.
 6. **Codex `shell_environment_policy.inherit="core"`** keeps keys out of its shell: run a read round that prints the environment.
 7. **The Action on a real pull request**, including `codex login --with-api-key` reading the key from stdin.
+8. **Claude folder denial.** `Read(//abs/dir/**)` in `permissions.deny`, the same form as the allow rules. Check: put a file in an ignored folder and ask a read round to open it.
 
 Record results here with CLI versions and dates.
 
 ## Known residuals
+
+- **The viewer's launch key is in the address it opens.** On a shared machine another user may see a browser's command line (for example `/proc/<pid>/cmdline` on Linux). The key only opens that viewer and dies with it; use `--no-open` and paste the address yourself where that matters.
+- **`tests/test_watch.py` run on its own** errors on rooms with table runs: its loader restores `sys.path`, so `watch.py`'s lazy `import connectors` fails. It passes in the full suite, and the CLI is not affected.
 
 - **Codex reads are not path-limited.** Its read-only sandbox limits writes, not reads, so a Codex reviewer can open files outside the repository. With the network off it has no channel to send them. Use `--seats claude,gemini` where that matters.
 - **Gemini `search_web`.** No deny rule was verified for it; a search query (not a page fetch) remains possible in a read round. Its research helper (`invoke_subagent`) also ran in Council's tests despite the pointer.

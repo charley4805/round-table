@@ -580,7 +580,8 @@ def claude_round(a, meta, n, files):
         allow += [f"Read({w}/**)", f"Edit({w}/**)", f"Write({w}/**)"]
         tools += ",Edit,Write"
         cwd = fwd(a.write)
-    deny = [f"Read({claude_rule_path(p)})" for p in (a.deny_read or [])]
+    # A denied folder covers everything beneath it, in the same "/**" form the allow rules use.
+    deny = [f"Read({claude_rule_path(p)}{'/**' if Path(p).is_dir() else ''})" for p in (a.deny_read or [])]
     if "shell" in a.allow:
         tools += ",Bash"
         allow += ["Bash"]                     # every command, in any folder: only with the user's OK

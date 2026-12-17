@@ -339,6 +339,10 @@ def run(args, table) -> dict:
     run_root = secure.private_dir(Path(args.out).resolve() if args.out else home / "tables" /
                                   ("scenarios-" + table.now_id(repo.name)))
     ctx = C.plan(repo, home, sc, lambda p: secure.ignored(p, ignore))
+    related_hits = secure.scan_files(repo, [r["path"] for r in ctx["related"]], ignore)
+    if related_hits and not args.allow_secrets:
+        raise ScenarioError("the secret scan flagged related files the designers would be pointed at, so nothing "
+                            "was sent: " + "; ".join(f"{h['file']}:{h['line']} {h['kind']}" for h in related_hits[:8]))
     ctx_text = C.brief_section(ctx, repo)
     data = M.load(home, repo)
     wins = sorted({e["category"] for e in M.active(data, ("scenario_win",))})
@@ -425,7 +429,9 @@ def run(args, table) -> dict:
 def gherkin(s: dict) -> str:
     steps = [l.strip(" -") for l in re.split(r"\n|(?<=\.)\s+(?=\d+[.)])", s["steps"]) if l.strip(" -")]
     lines = [f"Scenario: {s['title']}", f"  Given {s['preconditions'] or 'the system in its normal state'}"]
-    lines += [f"  {'When' if i == 0 else 'And'} {re.sub(r'^\d+[.)]\s*', '', st)}" for i, st in enumerate(steps or ['the action runs'])]
+    # No backslash inside an f-string expression: that is a SyntaxError before Python 3.12.
+    steps = [re.sub(r"^\d+[.)]\s*", "", st) for st in steps] or ["the action runs"]
+    lines += [f"  {'When' if i == 0 else 'And'} {st}" for i, st in enumerate(steps)]
     lines.append(f"  Then {s['expected'] or 'the result is correct'}")
     return "\n".join(lines)
 

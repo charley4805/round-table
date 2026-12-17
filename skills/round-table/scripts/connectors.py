@@ -114,8 +114,11 @@ def markdown(table: dict) -> str:
     out += ["", f"High-confidence issues: {sum(1 for i in issues if i['confidence'] == 'high')}. "
             f"Disputed: {len(disputed)}. Discarded as unanchored or out of scope: {len(table['rejected'])}.", "",
             "> Advisory. Confidence comes from independent agreement and cross-examination, not from any "
-            "model's say-so. Check each issue against the code before acting.", "",
-            "## Issues", ""]
+            "model's say-so. Check each issue against the code before acting.", ""]
+    if table.get("incomplete_parts"):
+        out += [f"> **Not fully reviewed:** no reviewer completed part(s) {table['incomplete_parts']} "
+                f"(blocked or failed). Fewer issues there does not mean fewer defects.", ""]
+    out += ["## Issues", ""]
     out += [issue_markdown(i) + "\n" for i in live] or ["No issues.\n"]
     if disputed:
         out += ["## Disputed (refuted on cross-examination)", ""] + [issue_markdown(i) + "\n" for i in disputed]
@@ -258,7 +261,8 @@ def github_payload(table: dict, issues: list[dict], head_sha: str, files: list[d
             comments.append({"path": issue["path"], "line": line, "side": "RIGHT", "body": body})
         else:
             elsewhere.append(issue)            # GitHub refuses a comment on a line outside the diff
-    summary = room_summary(table)
+    # Only the selected issues: the summary must not leak findings filtered out or rejected.
+    summary = room_summary({**table, "issues": issues})
     if elsewhere:
         summary += "\n### Outside the diff\n\n" + "\n\n".join(issue_markdown(i, "####") for i in elsewhere)
     return {"commit_id": head_sha, "event": "COMMENT", "body": summary[:60_000], "comments": comments}

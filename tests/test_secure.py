@@ -81,6 +81,12 @@ class SecureTests(unittest.TestCase):
         self.assertFalse(secure.note_is_signed(other, "hi"))
         self.assertTrue((self.root / "home" / "keys" / "notes.key").is_file())
 
+    def test_secret_scan_reads_the_whole_of_a_long_line(self):
+        # RT-007: lines were cut at 4000 characters, so a key late in minified JSON passed the gate.
+        key = "AKIA" + "QWERTYUIOPASDFGH"
+        hits = secure.scan_text('{"pad": "' + "a" * 5000 + '", "aws": "' + key + '"}')
+        self.assertEqual([h["kind"] for h in hits], ["aws-access-key"])
+
     def test_secret_scan_finds_real_shapes_and_skips_placeholders(self):
         text = "\n".join([
             "aws = 'AKIAQWERTYUIOPASDFGH'",

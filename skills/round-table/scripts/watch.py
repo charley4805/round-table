@@ -26,7 +26,7 @@ import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import challenge  # noqa: E402
@@ -34,6 +34,10 @@ import runner as plan_runner  # noqa: E402
 import secure  # noqa: E402
 
 TOKEN = secrets.token_urlsafe(24)
+# The page embeds TOKEN, so the page itself needs a credential: LAUNCH is only in the address this
+# process prints and opens. The first visit trades it for an HttpOnly, SameSite=Strict cookie and a
+# redirect to a clean address, so another local user who can reach the port gets neither.
+LAUNCH = secrets.token_urlsafe(24)
 ROOT = Path.home() / ".roundtable" / "rooms"
 WINDOWS_CLAUDE_LOGIN = None  # no session override: the probe and standalone Ask use the saved choice
 MAX_TEXT = 400_000          # the most of one brief or answer sent to the page
@@ -589,6 +593,20 @@ class Handler(BaseHTTPRequestHandler):
         host = (self.headers.get("Host") or "").split(":")[0].strip("[]").lower()
         return host in ("127.0.0.1", "localhost", "::1")
 
+    def cookie_name(self):
+        # Cookies ignore the port, so two viewers on one machine each need their own name.
+        return f"rt_launch_{self.server.server_address[1]}"
+
+    def launch_ok(self, query):
+        given = (query.get("k") or [""])[0]
+        if given and secrets.compare_digest(given, LAUNCH):
+            return "query"
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == self.cookie_name() and secrets.compare_digest(value, LAUNCH):
+                return "cookie"
+        return None
+
     def send(self, code, body, kind="application/json; charset=utf-8"):
         data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
         self.send_response(code)
@@ -607,6 +625,19 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         query = parse_qs(url.query)
         if url.path == "/":
+            how = self.launch_ok(query)
+            if not how:
+                return self.send(403, b"Open the address that watch.py printed; it carries this viewer's key.\n",
+                                 "text/plain; charset=utf-8")
+            if how == "query":
+                rest = urlencode([(k, v) for k, vs in query.items() if k != "k" for v in vs])
+                self.send_response(303)
+                self.send_header("Location", "/" + ("?" + rest if rest else ""))
+                self.send_header("Set-Cookie", f"{self.cookie_name()}={LAUNCH}; HttpOnly; SameSite=Strict; Path=/")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             return self.send(200, PAGE.replace("__TOKEN__", TOKEN)
                              .encode("utf-8"), "text/html; charset=utf-8")
         if url.path in ("/sky.png", "/dither.png"):
@@ -714,11 +745,11 @@ def main():
             continue
     if not server:
         sys.exit(f"council live: no free port from {args.port} to {args.port + 19}")
-    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    url = f"http://127.0.0.1:{server.server_address[1]}/?k={LAUNCH}"
     if args.demo:
-        url += "?demo=1"
+        url += "&demo=1"
     elif args.room:
-        url += "?room=" + quote(args.room)
+        url += "&room=" + quote(args.room)
     print(f"council live: {url}\nwatching {ROOT}\nCtrl+C to stop", flush=True)
     if not args.no_open:
         threading.Timer(0.4, webbrowser.open, [url]).start()

@@ -117,6 +117,20 @@ class ContextTests(AgentCase):
         listing = briefs[0].read_text().split("## Files to review")[1]
         self.assertLess(listing.index("auth.py"), listing.index("readme_helper.py"))
 
+    def test_a_secret_in_a_related_file_stops_the_table(self):
+        # RT-002/RT-005: related (unchanged) files are put in every brief, so they pass the same gate.
+        git = lambda *a: subprocess.run(["git", *a], cwd=self.repo, check=True, capture_output=True)
+        (self.repo / "api.py").write_text(API + "\nAWS_KEY = 'AKIA" + "QWERTYUIOPASDFGH'\n")
+        git("add", "api.py")
+        git("commit", "-qm", "caller with a key")
+        code, out = self.run_table("--no-cross-exam")
+        self.assertEqual(code, 2, out)
+        self.assertIn("related files", out["error"])
+        self.assertIn("api.py", out["error"])
+        self.assertEqual(self.calls(), [], "no model was called")
+        code, out = self.run_table("--no-cross-exam", "--allow-secrets")
+        self.assertEqual(code, 0, out)
+
     def test_ignored_files_are_never_added_as_context(self):
         (self.repo / ".roundtableignore").write_text("api.py\n")
         code, out = self.run_table("--no-cross-exam")
@@ -164,6 +178,22 @@ class GateTests(AgentCase):
             self.main("dispose", "--run", run, "--id", issue["id"], "--verdict", "reject")
         self.assertEqual(self.main("gate", "--run", run, "--fail-on", "low", "--min-confidence", "low")[0], 0,
                          "rejected issues never block")
+
+
+class GateIncompleteTests(AgentCase):
+    def test_gate_fails_when_a_part_was_not_reviewed(self):
+        code, out = self.run_table("--no-cross-exam")
+        run = out["run"]
+        data = json.loads((Path(run) / "table.json").read_text())
+        for issue in data["issues"]:
+            self.main("dispose", "--run", run, "--id", issue["id"], "--verdict", "reject")
+        self.assertEqual(self.main("gate", "--run", run, "--fail-on", "low", "--min-confidence", "low")[0], 0)
+        data = json.loads((Path(run) / "table.json").read_text())
+        data["incomplete_parts"] = [1]
+        (Path(run) / "table.json").write_text(json.dumps(data))
+        code, res = self.main("gate", "--run", run, "--fail-on", "low", "--min-confidence", "low")
+        self.assertEqual(code, 1)
+        self.assertIn("not fully reviewed", res["error"])
 
 
 class MemoryTests(AgentCase):
@@ -252,6 +282,31 @@ class SplitCmdTests(unittest.TestCase):
     def test_posix_split_unchanged(self):
         self.assertEqual(S.split_cmd(r"python -c 'print(1)' a\ b {file}", nt=False),
                          ["python", "-c", "print(1)", "a b", "{file}"])
+
+
+class PortabilityTests(unittest.TestCase):
+    def test_gherkin_strips_step_numbers(self):
+        text = S.gherkin({"title": "t", "preconditions": "", "expected": "", "steps": "1. open\n2) click"})
+        self.assertIn("  When open", text)
+        self.assertIn("  And click", text)
+
+    @unittest.skipIf(sys.version_info < (3, 12), "needs the 3.12 tokenizer to see inside f-strings")
+    def test_no_backslash_inside_an_f_string_expression(self):
+        # RT-006: legal from Python 3.12 (PEP 701) but a SyntaxError on 3.10/3.11, which are supported.
+        import tokenize
+        scripts = Path(T.__file__).resolve().parents[1] / "skills" / "round-table" / "scripts"
+        bad = []
+        for path in scripts.glob("*.py"):
+            depth = 0
+            with path.open(encoding="utf-8") as fh:
+                for tok in tokenize.generate_tokens(fh.readline):
+                    if tok.type == tokenize.FSTRING_START:
+                        depth += 1
+                    elif tok.type == tokenize.FSTRING_END:
+                        depth -= 1
+                    elif depth and tok.type != tokenize.FSTRING_MIDDLE and "\\" in tok.string:
+                        bad.append(f"{path.name}:{tok.start[0]}")
+        self.assertEqual(bad, [])
 
 
 class ScenarioTests(AgentCase):

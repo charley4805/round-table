@@ -329,6 +329,7 @@ class ServerTests(WatchCase):
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.cookie = {"Cookie": f"rt_launch_{self.server.server_address[1]}={watch.LAUNCH}"}
 
     def call(self, path, body=None, headers=None):
         data = json.dumps(body).encode() if body is not None else None
@@ -342,7 +343,7 @@ class ServerTests(WatchCase):
             return problem.code, problem.read()
 
     def test_page_and_rooms_are_served_and_the_page_loads_nothing_from_outside(self):
-        status, page = self.call("/")
+        status, page = self.call("/", headers=self.cookie)
         self.assertEqual(status, 200)
         text = page.decode("utf-8")
         self.assertIn(watch.TOKEN, text)
@@ -356,6 +357,31 @@ class ServerTests(WatchCase):
         self.assertTrue(json.loads(self.call(f"/api/room?id=task&v={version}")[1])["same"])
         self.assertEqual(self.call("/api/room?id=../x")[0], 404)
 
+    def test_the_page_holding_the_token_needs_the_launch_key(self):
+        # RT-003: the page embeds the API token, so another local user must not get it with a bare GET.
+        status, page = self.call("/")
+        self.assertEqual(status, 403)
+        self.assertNotIn(watch.TOKEN.encode(), page)
+        self.assertEqual(self.call("/?k=wrong")[0], 403)
+        wrong_port = {"Cookie": f"rt_launch_1={watch.LAUNCH}"}
+        self.assertEqual(self.call("/", headers=wrong_port)[0], 403)
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+        opener = urllib.request.build_opener(NoRedirect)
+        try:
+            opener.open(self.url + f"/?k={watch.LAUNCH}&room=task", timeout=10)
+            self.fail("expected a redirect")
+        except urllib.error.HTTPError as reply:
+            self.assertEqual(reply.code, 303)
+            self.assertEqual(reply.headers["Location"], "/?room=task")
+            cookie = reply.headers["Set-Cookie"]
+            self.assertIn(f"rt_launch_{self.server.server_address[1]}={watch.LAUNCH}", cookie)
+            self.assertIn("HttpOnly", cookie)
+            self.assertIn("SameSite=Strict", cookie)
+            self.assertNotIn(watch.TOKEN.encode(), reply.read())
+
     def test_reading_a_room_needs_the_token(self):
         # Briefs and answers must not be readable by another local user or a page in another tab.
         self.assertEqual(self.call("/api/rooms", headers={"X-Other": "1"})[0], 403)
@@ -363,7 +389,7 @@ class ServerTests(WatchCase):
         self.assertEqual(self.call("/api/rooms")[0], 200)
 
     def test_light_ascii_default_and_local_fonts(self):
-        status, page = self.call("/")
+        status, page = self.call("/", headers=self.cookie)
         self.assertEqual(status, 200)
         self.assertIn(b'<body class="paper">', page)
         self.assertIn(b'<pre id="landscape" aria-hidden="true">', page)

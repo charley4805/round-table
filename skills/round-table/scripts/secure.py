@@ -215,9 +215,9 @@ def redact(value: str) -> str:
 
 def scan_text(text: str, label: str = "<text>") -> list[dict]:
     hits = []
+    # Whole lines: a key after column 4000 of a minified file is still a key. The patterns have no
+    # nested quantifiers, so a 2 MB line scans in well under a second (files are capped at MAX_SCAN_BYTES).
     for number, line in enumerate(text.splitlines(), 1):
-        if len(line) > 4000:
-            line = line[:4000]
         for kind, pattern in SECRET_PATTERNS:
             for match in pattern.finditer(line):
                 value = match.group(match.lastindex or 0)

@@ -306,7 +306,10 @@ def similar(a: dict, b: dict) -> bool:
     tb = terms(b["title"] + " " + b["evidence"])
     overlap = len(ta & tb) / max(1, len(ta | tb))
     if sa and sb:
-        return a["category"] == b["category"] or overlap >= 0.12
+        # Nearby lines are not enough, and neither is a shared category: two different defects in
+        # one function would merge into one issue with false 2/2 agreement and skip cross-exam.
+        # Real duplicates share wording (0.16-0.24 in a live run); a shared category lowers the bar a little.
+        return overlap >= (0.08 if a["category"] == b["category"] else 0.12)
     return overlap >= 0.3            # no lines on one side: only clearly the same text
 
 

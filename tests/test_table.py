@@ -204,6 +204,21 @@ class FindingsTests(unittest.TestCase):
         self.assertEqual((loop["found_by"], loop["confidence"], loop["agreement"]), (["codex", "gemini"], "high", "2/3"))
         self.assertEqual([i["id"] for i in issues], ["RT-001", "RT-002"])
 
+    def test_different_defects_on_nearby_lines_stay_separate(self):
+        # RT-001: same file, same category, two lines apart, different defects -> two issues, not false 2/2.
+        a = {"title": "SQL injection through the name filter", "severity": "high", "category": "security",
+             "path": "app.py", "line_start": 10, "line_end": 10,
+             "evidence": "The name parameter is concatenated into the SELECT statement unescaped."}
+        b = {"title": "Database password echoed in the debug banner", "severity": "medium", "category": "security",
+             "path": "app.py", "line_start": 12, "line_end": 12,
+             "evidence": "Startup prints the configured credential to stdout where logs collect it."}
+        found = [F.normalize_finding(x, s, 1)[0] for x, s in ((a, "codex"), (b, "claude"))]
+        for f in found:
+            f["anchor"] = "anchored"
+        issues = F.cluster(found)
+        self.assertEqual(len(issues), 2)
+        self.assertEqual(sorted(i["found_by"][0] for i in issues), ["claude", "codex"])
+
     def test_scores_from_cross_examination(self):
         base = {"found_by": ["codex"], "anchor": "anchored", "severity": "high", "path": "a", "line_start": 1}
         self.assertEqual(F.score({**base, "cross_exam": {"verdict": "confirmed"}}, 3)["confidence"], "high")
@@ -336,6 +351,36 @@ class TableTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("no reviewer returned a usable review", out["error"])
 
+    def test_blocked_reviews_are_not_working_reviews(self):
+        # RT-009: BLOCKED means the reviewer could not read what it needed; zero issues from it is not a pass.
+        blocked = '```json\n' + json.dumps({"verdict": "BLOCKED", "summary": "could not read", "findings": [],
+                                            "coverage": [], "limitations": ["app.py was not readable"]}) + '\n```'
+        with patch.dict(os.environ, {f"FAKE_ANSWER_{s}": blocked for s in ("CODEX", "GEMINI", "CLAUDE")}):
+            code, out = self.run_table("--no-cross-exam")
+        self.assertEqual(code, 2)
+        self.assertIn("BLOCKED", out["error"])
+        with patch.dict(os.environ, {"FAKE_ANSWER_CODEX": blocked}):
+            code, out = self.run_table("--no-cross-exam")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(any(r.startswith("codex") and "BLOCKED" in r for r in out["failed_reviewers"]))
+        self.assertEqual(out["incomplete_parts"], [])
+
+    def test_an_ignored_folder_is_denied_as_a_whole(self):
+        # RT-008: "secrets/" used to match the folder, drop it (not a file) and deny nothing.
+        (self.repo / "secrets").mkdir()
+        (self.repo / "secrets" / "config.py").write_text("x = 1\n")
+        (self.repo / "secrets" / "deep").mkdir()
+        (self.repo / "secrets" / "deep" / "k.txt").write_text("k\n")
+        self.assertEqual(table.deny_list(self.repo, ["secrets/"]), [str(self.repo / "secrets")])
+        self.assertEqual(table.deny_list(self.repo, ["/secrets/config.py"]), [str(self.repo / "secrets" / "config.py")])
+        (self.repo / ".roundtableignore").write_text("secrets/\n")
+        code, out = self.run_table("--no-cross-exam", "--seats", "claude")
+        self.assertEqual(code, 0, out)
+        settings = json.loads((Path(out["run"]) / "claude-p1" / "r1-settings.json").read_text())
+        rules = [r for r in settings["permissions"]["deny"] if "secrets" in r]
+        self.assertEqual(len(rules), 1)
+        self.assertTrue(rules[0].startswith("Read(") and rules[0].endswith("/secrets/**)"), rules)
+
     def test_large_scope_is_split_into_parts(self):
         for n in range(5):
             (self.repo / f"m{n}.py").write_text(f"x{n} = {n}\n" * 200)
@@ -407,6 +452,15 @@ class ConnectorTests(unittest.TestCase):
         self.assertEqual([c["line"] for c in payload["comments"]], [10])
         self.assertIn("Outside the diff", payload["body"])
         self.assertEqual(payload["event"], "COMMENT")
+
+    def test_github_summary_lists_only_the_selected_issues(self):
+        # RT-004: the review body summary used the whole table, leaking filtered-out and rejected findings.
+        hidden = {**self.issue, "id": "RT-003", "title": "Secret rejected finding", "path": "hidden.py"}
+        self.table["issues"].append(hidden)
+        payload = connectors.github_payload(self.table, [self.issue], "abc", [{"filename": "app.py", "patch": ""}])
+        self.assertIn("SQL injection", payload["body"])
+        self.assertNotIn("Secret rejected finding", payload["body"])
+        self.assertNotIn("hidden.py", payload["body"])
 
     def test_github_dry_run_never_posts(self):
         calls = []
