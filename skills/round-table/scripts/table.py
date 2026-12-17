@@ -763,7 +763,9 @@ def main(argv=None) -> int:
     except (TableError, plan_runner.RunError, OSError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}))
         return 2
-    print(json.dumps(out, ensure_ascii=False))
+    # ASCII-escaped: a Windows console or pipe in cp1252 cannot print the severity emoji, and a crash
+    # here would come after a publish had already been sent.
+    print(json.dumps(out))
     return 0 if out.get("ok") else 1
 
 

@@ -74,6 +74,28 @@ These depend on real CLI behavior that fake CLIs cannot prove. Run each once on 
 
 Record results here with CLI versions and dates.
 
+### Live results, 2026-12-17, Windows 11 (claude 2.1.350, codex-cli 0.178.0, agy 1.5.32)
+
+Each check used harmless marker files in a scratch folder outside any repository, and was judged from the run's own event log, not from what the model said.
+
+| # | Check | Result |
+|---|---|---|
+| 1 | Codex web search off | **Passed.** Asked to use its web search tool, it answered "NO WEB TOOL", and the event log has no search call. |
+| 2 | Claude `--deny-read` on a file | **Passed.** Read was refused ("denied by your permission settings"); Grep and Glob left the file out silently. Its marker appears nowhere in the event log. |
+| 3 | Gemini `read_url(*)` deny | **Not run.** agy 1.5.32 is installed but not yet signed in. |
+| 4 | Table end to end on a real PR | **Passed, two families.** A throwaway PR with four planted bugs (a percent discount used as a fraction, SQL injection, a missing tenant filter, a page off by one): codex and claude both found the discount, injection and paging bugs, all anchored; the tenant filter came back as the fix for the injection, not as its own issue. Gemini was not seated (see 3). |
+| 5 | GitHub publishing with `--yes` | **Passed.** The review was posted with 4 inline comments, each on the line in the diff; the PR was then closed and its branch deleted. **Jira not run:** it needs `JIRA_BASE_URL`, `JIRA_EMAIL` and `JIRA_API_TOKEN` for a sandbox project. |
+| 6 | Codex `inherit="core"` | **Passed.** The shell saw 51 variables against 102 in the parent, none named like a token, key, secret or password, and not a canary variable set in the parent. |
+| 7 | The Action on a real PR | **Not run.** The repository has no `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` secret. |
+| 8 | Claude folder denial (`/**`) | **Passed.** Same as 2 for a file inside the denied folder. |
+
+Found and fixed during these checks (each with a test that fails on the old code):
+
+- **Generated tests never ran under Codex on Windows.** Codex runs commands through PowerShell there. The brief's `$ ` prompt marker was copied into the command, so a full Python path failed with "The term '$' is not recognized". With plain `python`, the commands ran but were not matched back, because the PowerShell wrapper was not removed. The brief now gives the commands in a fenced block, quoted for PowerShell on Windows. The wrapper is removed in both forms Codex records: single-quoted, and double-quoted with escaped backslashes. The fake Codex now records commands the same way. After the fix, real Codex ran a passing and a failing test with both command forms, and each was recorded correctly.
+- **`table.py` crashed printing its result to a Windows pipe.** The cp1252 encoding cannot hold the severity emoji. For `publish --yes`, the crash came after the post had been sent. The result is now printed as ASCII-escaped JSON.
+
+One intermittent failure was seen once in a full run on Windows: `ViewerTests.test_table_and_scenario_results_appear_in_the_room`. It passed alone, in its module twice, and in the next full run.
+
 ## Known residuals
 
 - **The viewer's launch key is in the address it opens.** On a shared machine another user may see a browser's command line (for example `/proc/<pid>/cmdline` on Linux). The key only opens that viewer and dies with it; use `--no-open` and paste the address yourself where that matters.

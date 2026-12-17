@@ -368,6 +368,24 @@ class RunOneTests(unittest.TestCase):
         self.assertLess(time.time() - started, 40)
 
 
+class CodexWindowsCommandTests(unittest.TestCase):
+    """Strings recorded live from codex-cli 0.178.0 on Windows 11 (2026-12-17)."""
+
+    def test_unwrap_single_quoted_powershell(self):
+        raw = '"C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe" -Command \'python tests/t_pass.py\''
+        self.assertEqual(S.unwrap(raw), "python tests/t_pass.py")
+
+    def test_unwrap_double_quoted_powershell_with_escaped_backslashes(self):
+        raw = ('"C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe" -Command '
+               '"C:\\\\Users\\\\me\\\\Python312\\\\python.exe tests/t_pass.py"')
+        self.assertEqual(S.unwrap(raw), "C:\\Users\\me\\Python312\\python.exe tests/t_pass.py")
+
+    def test_ps_join_leaves_plain_paths_bare_and_quotes_the_rest(self):
+        self.assertEqual(S.ps_join(["C:\\Py\\python.exe", "tests/t.py"]), "C:\\Py\\python.exe tests/t.py")
+        self.assertEqual(S.ps_join(["C:\\Program Files\\Py\\python.exe", "it's"]),
+                         "& 'C:\\Program Files\\Py\\python.exe' 'it''s'")
+
+
 class ScenarioTests(AgentCase):
     def run_scenarios(self, *extra, codex=None, gemini=None, claude=None):
         env = {"FAKE_ANSWER_CODEX": codex or scenario_json([ADMIN_ROW, COVERED_ROW]),

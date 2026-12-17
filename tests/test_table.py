@@ -69,16 +69,30 @@ if codex and '# Test runner' in brief:
     import shlex, subprocess
     print(json.dumps({'type': 'thread.started', 'thread_id': session}))
     extra = os.environ.get('FAKE_EXTRA_CMD')
-    lines = [l[2:] for l in brief.splitlines() if l.startswith('$ ')] + ([extra] if extra else [])
+    block = brief.split('```text\n', 1)[1].split('\n```', 1)[0] if '```text\n' in brief else ''
+    lines = [l for l in block.splitlines() if l.strip()] + ([extra] if extra else [])
     for n, line in enumerate(lines):
         if os.environ.get('FAKE_LIE') and n == 0:
             line = 'true'           # a guest that "runs" something else must not count as a pass
         env = None
         if 'shell_environment_policy.inherit="core"' in argv:      # emulate Codex's core-only shell env
             env = {k: v for k, v in os.environ.items() if k in ('PATH', 'HOME', 'LANG', 'TMPDIR', 'SYSTEMROOT')}
-        proc = subprocess.run(shlex.split(line), capture_output=True, text=True, env=env)
+        run = line[2:] if line.startswith('& ') else line          # PowerShell's call operator
+        if os.name == 'nt':        # PowerShell quoting: '' inside single quotes; backslashes are literal
+            lexer = shlex.shlex(run.replace("''", "\x00"), posix=True)
+            lexer.whitespace_split, lexer.escape = True, ''
+            argv_run = [a.replace("\x00", "'") for a in lexer]
+            exe = '"C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe"'
+            if '\\' in line:     # as codex-cli 0.178.0 records it: double quotes, \\ and \" escaped
+                wrapped = exe + ' -Command "' + line.replace('\\', '\\\\').replace('"', '\\"') + '"'
+            else:
+                wrapped = exe + " -Command '" + line.replace("'", "''") + "'"
+        else:
+            argv_run = shlex.split(run)
+            wrapped = "bash -lc '" + line.replace("'", "'\\''") + "'"
+        proc = subprocess.run(argv_run, capture_output=True, text=True, env=env)
         print(json.dumps({'type': 'item.completed', 'item': {'id': str(n), 'type': 'command_execution',
-              'command': "bash -lc '" + line.replace("'", "'\\''") + "'", 'exit_code': proc.returncode,
+              'command': wrapped, 'exit_code': proc.returncode,
               'aggregated_output': proc.stdout + proc.stderr}}))
     Path(argv[argv.index('-o') + 1]).write_text('done')
     print(json.dumps({'type': 'turn.completed', 'usage': {}}))
@@ -567,6 +581,18 @@ class ConnectorTests(unittest.TestCase):
         if os.name != "nt":
             self.assertEqual(os.stat(out["file"]).st_mode & 0o777, 0o600)
         self.assertEqual(json.loads(Path(out["file"]).read_text())["version"], "2.1.0")
+
+    def test_result_prints_on_a_cp1252_stdout(self):
+        # Live check, Windows: a dry-run payload held a severity emoji and printing it to a pipe crashed
+        # (after a --yes publish would already have been sent).
+        raw = io.BytesIO()
+        stdout = io.TextIOWrapper(raw, encoding="cp1252")
+        with patch.object(table, "publish", return_value={"ok": True, "payload": {"body": "\U0001f7e5 critical"}}), \
+                patch.object(sys, "stdout", stdout):
+            code = table.main(["publish", "--run", "x", "--to", "github"])
+        stdout.flush()
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(raw.getvalue().decode("cp1252"))["payload"]["body"], "\U0001f7e5 critical")
 
     def test_github_dry_run_never_posts(self):
         calls = []
