@@ -228,11 +228,17 @@ class FindingsTests(unittest.TestCase):
 
     def test_untrusted_paths_are_checked_before_touching_the_filesystem(self):
         # RT-018: resolving //host/share on Windows opens an SMB connection before the check.
-        from unittest import mock
-        with mock.patch.object(F.Path, "resolve", autospec=True, wraps=F.Path.resolve) as resolve:
-            for bad in ("//attacker.example/share/x.py", "\\\\attacker\\share\\x.py", "C:relative.py"):
-                self.assertIsNone(F.safe_path(self.repo, bad), bad)
-            touched = [str(c.args[0]) for c in resolve.call_args_list]
+        real_resolve, touched = F.Path.resolve, []
+
+        def spy(path, *a, **k):              # records every lookup, then does the real one
+            touched.append(str(path))
+            return real_resolve(path, *a, **k)
+        bad = ["//attacker.example/share/x.py", "\\\\attacker\\share\\x.py"]
+        if os.name == "nt":
+            bad.append("C:relative.py")      # drive-relative on Windows; an ordinary file name elsewhere
+        with patch.object(F.Path, "resolve", spy):
+            for path in bad:
+                self.assertIsNone(F.safe_path(self.repo, path), path)
         self.assertFalse([t for t in touched if "attacker" in t], touched)
         self.assertEqual(F.safe_path(self.repo, str(self.repo.resolve() / "app.py")), self.repo.resolve() / "app.py")
 
