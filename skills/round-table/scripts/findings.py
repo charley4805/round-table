@@ -310,14 +310,15 @@ def terms(text: str) -> set:
     return {w for w in re.findall(r"[a-z_][a-z0-9_]{2,}", text.lower()) if w not in STOP}
 
 
-def similar(a: dict, b: dict) -> bool:
+def similarity(a: dict, b: dict) -> float | None:
+    """How alike two findings' wording is, or None when they cannot be the same defect."""
     if a["path"] != b["path"]:
-        return False
+        return None
     sa, ea = a.get("line_start"), a.get("line_end") or a.get("line_start")
     sb, eb = b.get("line_start"), b.get("line_end") or b.get("line_start")
     if sa and sb:
         if sa > eb + LINE_TOLERANCE or sb > ea + LINE_TOLERANCE:
-            return False
+            return None
     ta = terms(a["title"] + " " + a["evidence"])
     tb = terms(b["title"] + " " + b["evidence"])
     overlap = len(ta & tb) / max(1, len(ta | tb))
@@ -325,8 +326,14 @@ def similar(a: dict, b: dict) -> bool:
         # Nearby lines are not enough, and neither is a shared category: two different defects in
         # one function would merge into one issue with false 2/2 agreement and skip cross-exam.
         # Real duplicates share wording (0.16-0.24 in a live run); a shared category lowers the bar a little.
-        return overlap >= (0.08 if a["category"] == b["category"] else 0.12)
-    return overlap >= 0.3            # no lines on one side: only clearly the same text
+        bar = 0.08 if a["category"] == b["category"] else 0.12
+    else:
+        bar = 0.3                    # no lines on one side: only clearly the same text
+    return overlap if overlap >= bar else None
+
+
+def similar(a: dict, b: dict) -> bool:
+    return similarity(a, b) is not None
 
 
 def cluster(findings: list[dict]) -> list[dict]:
@@ -339,10 +346,18 @@ def cluster(findings: list[dict]) -> list[dict]:
             i = parent[i]
         return i
 
-    for i in range(len(findings)):
-        for j in range(i + 1, len(findings)):
-            if similar(findings[i], findings[j]):
-                parent[root(j)] = root(i)
+    # Closest pairs first, and an issue never takes two findings from one reviewer: that reviewer has
+    # already said they are different defects. Live run, three families: SQL injection and a missing
+    # tenant filter on the same lines were each reported separately by every reviewer, and merged into
+    # one issue that kept only one title.
+    pairs = sorted(((score, i, j) for i in range(len(findings)) for j in range(i + 1, len(findings))
+                    if (score := similarity(findings[i], findings[j])) is not None), key=lambda p: -p[0])
+    seats = [{f.get("seat") or ("finding", i)} for i, f in enumerate(findings)]
+    for _, i, j in pairs:
+        ri, rj = root(i), root(j)
+        if ri != rj and not (seats[ri] & seats[rj]):
+            parent[rj] = ri
+            seats[ri] |= seats[rj]
     groups: dict = {}
     for i, f in enumerate(findings):
         groups.setdefault(root(i), []).append(f)

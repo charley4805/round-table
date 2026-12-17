@@ -376,6 +376,8 @@ def review(args) -> dict:
     if deny and "codex" in seats:
         warnings.append("Codex cannot be denied reads (its sandbox limits writes, not reads), so the codex seat "
                         "could open files in .roundtableignore. Use --seats without codex where that matters.")
+    if "gemini" in seats:
+        warnings.append(ask.P.GEMINI_SEARCH_WARNING + " Use --seats without gemini where that matters.")
     groups = chunks(sc, args.budget, args.files_per_chunk)
     context = Path(args.context).read_text(encoding="utf-8") if args.context else ""
     started = time.time()

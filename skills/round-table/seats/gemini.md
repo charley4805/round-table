@@ -1,6 +1,6 @@
 # Seat: gemini (Google Antigravity CLI, `agy`)
 
-Verified live on Windows 11 with agy 1.5.20 and 1.5.21. Other platforms are covered by the fake-CLI tests only: the permission rules below are Antigravity's own and should behave the same, but that has not been checked on macOS or Linux.
+Verified live on Windows 11 with agy 1.5.20, 1.5.21 and 1.5.32. Other platforms are covered by the fake-CLI tests only: the permission rules below are Antigravity's own and should behave the same, but that has not been checked on macOS or Linux.
 
 This is the seat with the most traps. Read this card through before the first call.
 
@@ -19,7 +19,7 @@ A refused call comes back to the guest as an error and the round goes on, so the
 - **It cannot write, and it cannot run commands.** The round runs in `accept-edits` mode with deny rules on file writes (which covers its edit tool), every command, connector (MCP) tools and URL fetches. Verified: an edit was refused, a command was refused, and so was a command that asked to bypass the sandbox.
 - **Why no shell.** Antigravity runs commands in a terminal sandbox, and it is tempting to leave that on so a reviewer can search and read git history. It is not a boundary: a command can ask to run outside the sandbox. In testing, with file writes denied and the shell left on, a command with the bypass set wrote a file into the project. So commands are denied outright.
 - **So it can only open files by path.** It cannot list a folder, search, or use git. It can follow paths it finds inside files it reads, as long as they stay inside the folders it was given: the project (`--cwd`), any `--read` folders, and its run folder.
-- **No network unless `--research`.** Page reads (`read_url`) are denied in every round unless research was asked for, and the pointer tells it not to search. `search_web` has no deny rule verified on this CLI, so a search query (not a page fetch) remains possible; treat that as residual. Files passed with `--deny-read` get a `read_file` deny rule.
+- **No network unless `--research`.** Page reads (`read_url`) are denied in every round unless research was asked for, and the pointer tells it not to search. `search_web` cannot be denied: checked live on agy 1.5.32 (2026-12-17), it ran in a read round that was told not to search, and neither `search_web(*)` nor `search_web` in `permissions.deny` stopped it. So every gemini round reports `network: true` and carries a warning, and the table warns whenever gemini is seated. Leave gemini out of reviews of code whose content must not leave the machine. Files passed with `--deny-read` get a `read_file` deny rule.
 - **The user's Antigravity skills and plugins are still loaded into its instructions**, along with a rule telling it to read any skill that looks relevant. The script tells it to ignore them.
 - **Plugin hooks are not switched off.** Antigravity has no per-run switch for them. If the user has a plugin that defines hooks, whether they run for a headless guest is not known. They are the user's own plugin scripts, not something the guest controls, but this seat is not hook-free the way the other two are.
 

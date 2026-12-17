@@ -305,7 +305,12 @@ class AskTests(unittest.TestCase):
             with self.subTest(seat=seat, research=False):
                 code, result = self.invoke(seat)
                 self.assert_answer(code, result)
-                self.assertIs(result["network"], False)
+                # agy has no deny rule for search_web (checked live, 1.5.32): say so instead of claiming none.
+                self.assertIs(result["network"], seat == "gemini")
+                if seat == "gemini":
+                    self.assertIn("search_web", result["warning"])
+                else:
+                    self.assertNotIn("search_web", result["warning"] or "")
                 argv = self.invocation_record()["argv"]
                 if seat == "codex":
                     self.assertIn('web_search="disabled"', argv)

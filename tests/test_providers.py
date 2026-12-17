@@ -25,6 +25,12 @@ CODEX_MUST_DISABLE = {"apps", "plugins", "hooks", "multi_agent", "computer_use",
 
 def closed(profile, seat=None, argv=()):
     problems = {k: v for k, v in profile.items() if v != CLOSED.get(k, v)}
+    if seat == "gemini" and problems.get("network") is True:
+        # The one known opening: agy's search_web has no deny rule (live, 1.5.32), so it is reported and
+        # warned about instead. Page reads, the way to fetch a chosen URL, must still be shut.
+        del problems["network"]
+        if profile.get("page_reads"):
+            problems["page_reads"] = True
     if seat == "codex":
         disabled = {argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--disable"}
         missing = sorted(CODEX_MUST_DISABLE - disabled)

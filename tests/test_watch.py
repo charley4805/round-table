@@ -625,6 +625,22 @@ class AskRoomTests(unittest.TestCase):
         with patch.object(watch, "ROOT", self.home / "rooms"):
             self.assertEqual(sorted(r.name for r in watch.room_runs(folder)), ["one", "two"])
 
+    def test_a_locked_room_file_never_fails_joining(self):
+        # Live suite, Windows: three guests of one table joined the room at once, os.replace on room.json
+        # was refused (WinError 5) and that guest's whole round failed, losing its review.
+        run = make_run(self.home / "runs" / "one", "codex", [("2026-01-01T10:00:00", 5, "x")])
+        other = make_run(self.home / "runs" / "two", "gemini", [("2026-01-01T11:00:00", 5, "y")])
+        runner = sys.modules[ask.join_room.__module__]
+        with patch.object(runner.os, "replace", side_effect=PermissionError(13, "Access is denied")), \
+                patch.object(runner.time, "sleep"):
+            folder = ask.join_room("busy", run, "claude")          # the first save cannot land: still joins
+        self.assertEqual(len(list((folder / "runs").glob("*.txt"))), 1)
+        self.assertEqual(list(folder.glob("*.tmp")), [], "no temp file is left behind")
+        ask.join_room("busy", run, "claude")                        # now saved
+        with patch.object(runner.os, "replace", side_effect=AssertionError("unchanged room rewritten")):
+            ask.join_room("busy", other, "claude")                  # same host: room.json is left alone
+        self.assertEqual(len(list((folder / "runs").glob("*.txt"))), 2)
+
     def test_notes_are_handed_to_the_host_once(self):
         inbox = ask.room_folder("task") / "inbox"
         inbox.mkdir(parents=True)

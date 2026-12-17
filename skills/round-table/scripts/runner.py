@@ -86,6 +86,31 @@ def room_folder(name):
     return rt_home() / "rooms" / slug(name)
 
 
+def replace_room_file(folder: Path, about: Path, room: dict) -> None:
+    """Save room.json without ever failing the round that joins the room.
+
+    Several guests of one table join the same room at the same moment. On Windows, replacing a file
+    that another process has open is refused (WinError 5), which used to fail that guest's whole round.
+    The room file only names the room and its host, so after a short retry it is left as it was.
+    """
+    tmp = folder / f"{uuid.uuid4().hex}.tmp"
+    try:
+        save(tmp, room)
+        for attempt in range(20):
+            try:
+                os.replace(tmp, about)
+                return
+            except PermissionError:
+                time.sleep(0.05 * (attempt + 1) / 4)
+    except OSError:
+        pass
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
 def join_room(name, run_dir, host=None):
     """Put this conversation in a room: every conversation on one task, shown as one chat by `watch.py`.
 
@@ -99,13 +124,14 @@ def join_room(name, run_dir, host=None):
         room = json.loads(about.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         room = None
-    if not isinstance(room, dict):
+    changed = not isinstance(room, dict)
+    if changed:
         room = {"name": name, "created": datetime.now().isoformat(timespec="seconds")}
     if host and room.get("host") != host:
         room["host"] = host
-    tmp = folder / f"{uuid.uuid4().hex}.tmp"
-    save(tmp, room)
-    os.replace(tmp, about)
+        changed = True
+    if changed:
+        replace_room_file(folder, about, room)
     path = Path(run_dir).resolve().as_posix()
     (folder / "runs" / f"{slug(Path(run_dir).name)}-{hashlib.sha256(path.encode()).hexdigest()[:6]}.txt").write_text(
         path, encoding="utf-8")

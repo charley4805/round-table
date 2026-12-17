@@ -233,6 +233,30 @@ class FindingsTests(unittest.TestCase):
         self.assertEqual(len(issues), 2)
         self.assertEqual(sorted(i["found_by"][0] for i in issues), ["claude", "codex"])
 
+    def test_two_defects_one_reviewer_reported_apart_are_never_merged(self):
+        # Live, three families: every reviewer reported SQL injection and a missing tenant filter on the
+        # same lines as two findings; all six merged into one issue and the injection's title was lost.
+        inj = {"title": "SQL injection in find_invoice: invoice_id is put into the query with an f-string",
+               "severity": "critical", "category": "security", "path": "app.py", "line_start": 15, "line_end": 16,
+               "evidence": "find_invoice builds the invoice query from invoice_id with an f-string, so a crafted "
+                           "invoice_id runs its own SQL."}
+        ten = {"title": "find_invoice ignores tenant_id, so one tenant can read another tenant's invoice",
+               "severity": "critical", "category": "security", "path": "app.py", "line_start": 13, "line_end": 16,
+               "evidence": "find_invoice never filters the invoice query on tenant_id, so any invoice_id returns "
+                           "another tenant's row."}
+        found = []
+        for seat in ("codex", "gemini", "claude"):
+            for raw in (inj, ten):
+                f, _ = F.normalize_finding(raw, seat, len(found) + 1)
+                f["anchor"] = "anchored"
+                found.append(f)
+        self.assertTrue(F.similar(found[0], found[1]), "the two defects must look alike, or this proves nothing")
+        issues = F.cluster(found)
+        self.assertEqual(sorted(i["title"][:13] for i in issues), ["SQL injection", "find_invoice "])
+        for issue in issues:
+            self.assertEqual(issue["found_by"], ["claude", "codex", "gemini"])
+            self.assertEqual(len(issue["members"]), 3)
+
     def test_a_quote_spanning_a_blank_line_is_anchored(self):
         # RT-019: blank lines left a double space in the search text, so such quotes never matched.
         (self.repo / "gap.py").write_text("x = 1\n\ny = 2\n")
@@ -436,8 +460,15 @@ class TableTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertTrue(any("Codex cannot be denied reads" in w for w in out["warnings"]))
         self.assertIn("Codex cannot be denied reads", Path(out["report"]).read_text())
-        code, out = self.run_table("--no-cross-exam", "--seats", "gemini,claude")
+        code, out = self.run_table("--no-cross-exam", "--seats", "claude")
         self.assertEqual(out["warnings"], [])
+
+    def test_gemini_search_warning_whenever_gemini_is_seated(self):
+        # Live, agy 1.5.32: search_web ran in a read round despite deny rules; the user must be told.
+        code, out = self.run_table("--no-cross-exam", "--seats", "gemini,claude")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(any("search_web" in w for w in out["warnings"]), out["warnings"])
+        self.assertIn("search_web", Path(out["report"]).read_text())
 
     def test_out_inside_the_repo_is_refused_before_anything_is_created(self):
         # RT-033: the folder was created inside the repository, then refused.

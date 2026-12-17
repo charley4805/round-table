@@ -895,6 +895,8 @@ def work(a):
         elif ok:
             warning = "; ".join(filter(None, [warning, "the CLI reported no conversation id, so this run cannot be continued"]))
             meta["session_id"] = None
+        if seat == "gemini" and not (a.research or own_setup(a) or "web" in a.allow):
+            warning = "; ".join(filter(None, [warning, P.GEMINI_SEARCH_WARNING + " Use codex or claude where that matters"]))
         # a failed round leaves the stored session id as it was
         if ok:
             # What was asked for stays fixed for the rest of the conversation, so a review cannot
@@ -931,7 +933,7 @@ def work(a):
             "beyond_write_folder": ([x for x in a.allow if x in ("shell", "project-writes", "images")]
                                     + (["own-setup"] if own_setup(a) else [])) or None,
             "guest_setup": guest_setup(a),
-            "network": bool(a.research) or own_setup(a) or "web" in a.allow,
+            "network": bool(a.research) or own_setup(a) or "web" in a.allow or seat == "gemini",
             "seconds": entry["seconds"], "usage": entry["usage"],
             "note": entry["note"], "warning": warning, "error": error,
             "room": meta["room"], "user_notes": None if a.standalone else (take_notes(meta["room"]) or None)}

@@ -64,6 +64,12 @@ def claude_tools(*, write: bool = False, web: bool = False, shell: bool = False)
 
 # ---------------------------------------------------------------- gemini (agy)
 GEMINI_NO_NETWORK = ("read_url(*)", "execute_url(*)", "download_url(*)")
+# Antigravity's built-in web search (search_web) has no deny rule: checked live on agy 1.5.32, Windows,
+# 2026-12-17. Neither search_web(*) nor search_web in permissions.deny stopped it, toolPermission
+# "strict" refused allowed reads too, and a read round told not to search still searched. So a
+# gemini round always has a way out to the network: a search query.
+GEMINI_SEARCH_WARNING = ("Antigravity's web search (search_web) cannot be turned off, so the gemini seat can send "
+                         "search queries out even in a read round. A query can carry text from what it read.")
 GEMINI_NO_TOOLS = ("mcp(*)", "command(*)")
 GEMINI_SAFE_FLAGS = ("--disable-slash-commands", "--mode", "accept-edits")
 
@@ -102,7 +108,8 @@ def profile(seat: str, argv: list[str], settings: dict | None = None) -> dict:
             "writes": any(t in tools for t in ("Edit", "Write", "Bash")) or tools == ["*"],
         }
     return {
-        "network": not all(rule in deny for rule in GEMINI_NO_NETWORK) or "read_url(*)" in allow,
+        "network": True,               # search_web cannot be denied (see GEMINI_SEARCH_WARNING)
+        "page_reads": not all(rule in deny for rule in GEMINI_NO_NETWORK) or "read_url(*)" in allow,
         "mcp": "mcp(*)" not in deny,
         "commands": "command(*)" not in deny,
         "writes": "write_file(*)" not in deny,
