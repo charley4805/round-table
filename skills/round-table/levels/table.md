@@ -25,7 +25,7 @@ Run it in the background. It prints one line of JSON at the end with `run`, `rep
 
 | Step | What happens | Why |
 |---|---|---|
-| Egress gate | `.roundtableignore` and built-in ignores (dependencies, binaries) are dropped from scope; every remaining file is secret-scanned. A hit stops the table before any model is called. | Nothing you would not paste into a public issue is sent to three vendors. |
+| Egress gate | `.roundtableignore` and built-in ignores (dependencies, binaries) are dropped from scope; every remaining file, and every related file the brief points at, is secret-scanned (whole lines, UTF-16 included). A hit stops the table before any model is called. A file the scan cannot read (binary type, over 2 MB, a link) is dropped and listed as not reviewed. Ignored folders are denied to claude and gemini; codex cannot be denied reads, and the report warns when that applies. | Nothing you would not paste into a public issue is sent to three vendors. |
 | Blind fan-out | Each seat gets the same brief, read-only, with no network, connectors, MCP servers or hooks. | Independent opinions; no exfiltration channel. |
 | Anchoring | Every finding must cite path, lines and an exact quote. The quote is searched in the file: `anchored`, `moved` (lines corrected), `unverified` (no quote, lines exist), or discarded as `unanchored`, `bad_lines`, `missing_file`, `outside_repo`. | Invented findings never reach you with the same weight as real ones. A path outside the repository is never opened. |
 | Clustering | Same file, overlapping lines, same category or overlapping wording → one issue with `found_by`. | Three models saying the same thing is one issue with strong evidence, not three issues. |

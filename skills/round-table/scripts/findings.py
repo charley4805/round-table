@@ -8,8 +8,9 @@ repository; anything that points outside it is rejected, never read.
 from __future__ import annotations
 
 import json
+import os
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 SEVERITIES = ("critical", "high", "medium", "low")
 SEVERITY_RANK = {s: i for i, s in enumerate(SEVERITIES)}
@@ -148,14 +149,28 @@ def parse_review(answer: str, seat: str) -> dict:
 
 def safe_path(repo: Path, rel: str) -> Path | None:
     """The file a finding names, only if it resolves inside the repository."""
-    rel = rel.strip().strip("`'\"")
+    # The path is model output, so it is checked as text before anything touches the filesystem:
+    # resolving "//host/share/x" on Windows opens an SMB connection (and can leak credentials).
+    raw = rel.strip().strip("`'\"").replace("\\", "/")
+    if not raw or "\0" in raw or raw.startswith("//"):
+        return None
+    given = Path(repo).absolute()
     repo = Path(repo).resolve()
-    candidate = Path(rel)
-    if candidate.is_absolute():
-        try:
-            candidate = candidate.resolve().relative_to(repo)
-        except (ValueError, OSError):
+    pure = PureWindowsPath(raw) if os.name == "nt" else PurePosixPath(raw)
+    if pure.drive or pure.root:
+        if not pure.is_absolute():          # "C:foo" or "/etc" on Windows: relative to somewhere else
             return None
+        norm = Path(os.path.normpath(raw))
+        for base in (repo, given):
+            try:
+                candidate = norm.relative_to(base)
+                break
+            except ValueError:
+                continue
+        else:
+            return None
+    else:
+        candidate = Path(raw)
     rel = str(candidate).replace("\\", "/")
     while rel.startswith("./"):
         rel = rel[2:]
@@ -183,9 +198,10 @@ class SourceFile:
         parts, pos = [], 0
         for line in self.lines:
             squashed = _squash(line)
-            self.starts.append(pos)
-            parts.append(squashed)
-            pos += len(squashed) + 1
+            self.starts.append(pos)          # a blank line starts where the next text does
+            if squashed:                     # (so a quote spanning a blank line still matches)
+                parts.append(squashed)
+                pos += len(squashed) + 1
         self.flat = " ".join(parts)
 
     def line_of(self, offset: int) -> int:

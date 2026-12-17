@@ -99,8 +99,9 @@ def scope(args, repo: Path, ignore: list[str]) -> dict:
             if full is None:
                 raise TableError(f"path is outside the repository: {p}")
             if full.is_dir():
+                # Links are left out: their target may be outside the repository.
                 files += [x.relative_to(repo).as_posix() for x in sorted(full.rglob("*"))
-                          if x.is_file() and ".git" not in x.parts]
+                          if x.is_file() and not x.is_symlink() and ".git" not in x.parts]
             elif full.is_file():
                 files.append(full.relative_to(repo).as_posix())
         files = [f for f in dict.fromkeys(files) if not secure.ignored(f, ignore)]
@@ -118,7 +119,8 @@ def scope(args, repo: Path, ignore: list[str]) -> dict:
         if not text:     # untracked: show the whole file as added, unless it is too big to inline
             full = repo / path
             try:
-                if full.stat().st_size <= MAX_INLINE_BYTES:
+                # Never inline through a link: stat and read would follow it out of the repository.
+                if not full.is_symlink() and full.stat().st_size <= MAX_INLINE_BYTES:
                     body = full.read_text(encoding="utf-8", errors="replace")
                     text = f"--- /dev/null\n+++ b/{path}\n" + "".join("+" + l for l in body.splitlines(True))
             except OSError:
@@ -322,7 +324,18 @@ def review(args) -> dict:
                          f"(limit {MAX_FILES})")
 
     # Egress gate: every file a guest is pointed at. (A diff's added lines are in the current files.)
-    hits = secure.scan_files(repo, sc["files"], ignore)
+    # A file the scan cannot read (binary, over 2 MB, a link) is not clean, just unknown: it leaves
+    # the scope and the report lists it as not reviewed.
+    unscanned: list = []
+    hits = secure.scan_files(repo, sc["files"], ignore, unscanned)
+    if unscanned:
+        gone = {u["file"] for u in unscanned}
+        sc["files"] = [f for f in sc["files"] if f not in gone]
+        for f in gone:
+            sc["diffs"].pop(f, None)
+        if not sc["files"]:
+            raise TableError("nothing left to review: no file in scope could be secret-scanned (" +
+                             "; ".join(f"{u['file']}: {u['why']}" for u in unscanned[:8]) + ")")
     for path, diff in sc["diffs"].items():
         # Removed lines are pasted into briefs too, and a deleted key is still a live key.
         removed = "\n".join(l[1:] for l in diff.splitlines() if l.startswith("-") and not l.startswith("---"))
@@ -339,7 +352,13 @@ def review(args) -> dict:
     # Context controller: riskiest changed files first, plus callers and shared risky surface.
     ctx = C.plan(repo, home, sc, lambda p: secure.ignored(p, ignore), max_related=args.related)
     # The brief points every reviewer at the related files too, so they pass the same gate.
-    related_hits = secure.scan_files(repo, [r["path"] for r in ctx["related"]], ignore)
+    related_unscanned: list = []
+    related_hits = secure.scan_files(repo, [r["path"] for r in ctx["related"]], ignore, related_unscanned)
+    if related_unscanned:
+        gone = {u["file"] for u in related_unscanned}
+        ctx["omitted"] = [{"path": r["path"], "why": "could not be secret-scanned"} for r in ctx["related"]
+                          if r["path"] in gone] + ctx["omitted"]
+        ctx["related"] = [r for r in ctx["related"] if r["path"] not in gone]
     if related_hits and not args.allow_secrets:
         raise TableError("the secret scan flagged related files the reviewers would be pointed at, so nothing "
                          "was sent: " + "; ".join(f"{h['file']}:{h['line']} {h['kind']} ({h['preview']})"
@@ -349,10 +368,14 @@ def review(args) -> dict:
     hits += related_hits
     sc["files"] = ctx["order"]
     ctx_text = C.brief_section(ctx, repo)
-    run_root = secure.private_dir(Path(args.out).resolve() if args.out else home / "tables" /
-                                  now_id(repo.name))
-    if run_root == repo or repo in run_root.parents:
+    wanted = Path(args.out).resolve() if args.out else home / "tables" / now_id(repo.name)
+    if wanted == repo or repo in wanted.parents:      # checked before anything is created
         raise TableError("keep the table's records outside the repository")
+    run_root = secure.private_dir(wanted)
+    warnings = []
+    if deny and "codex" in seats:
+        warnings.append("Codex cannot be denied reads (its sandbox limits writes, not reads), so the codex seat "
+                        "could open files in .roundtableignore. Use --seats without codex where that matters.")
     groups = chunks(sc, args.budget, args.files_per_chunk)
     context = Path(args.context).read_text(encoding="utf-8") if args.context else ""
     started = time.time()
@@ -460,7 +483,7 @@ def review(args) -> dict:
         "tool": "round-table", "version": 1, "created": datetime.now().isoformat(timespec="seconds"),
         "repo": repo.as_posix(), "scope": {k: v for k, v in sc.items() if k != "diffs"},
         "host": args.host, "seats": seats, "lens": args.lens, "parts": len(groups),
-        "incomplete_parts": incomplete_parts,
+        "incomplete_parts": incomplete_parts, "unscanned": unscanned, "warnings": warnings,
         "elapsed_seconds": round(time.time() - started, 1),
         "reviews": reviews, "cross_exams": exams, "issues": issues, "rejected": rejected,
         "suppressed": suppressed, "context": {k: ctx[k] for k in ("related", "omitted", "risk")},
@@ -485,6 +508,7 @@ def review(args) -> dict:
             "disputed": sum(1 for i in issues if i["confidence"] == "disputed"),
             "rejected_unanchored": len(rejected), "suppressed_known_non_issues": len(suppressed),
             "incomplete_parts": incomplete_parts,
+            "not_scanned": [f"{u['file']} ({u['why']})" for u in unscanned], "warnings": warnings,
             "related_files": len(ctx["related"]), "memory_entries_used": len(set(memory_used)), "seats": seats,
             "failed_reviewers": [f"{r['seat']} p{r['part']}: {r.get('error') or r.get('parse_error')}"
                                  for r in reviews if r not in working],

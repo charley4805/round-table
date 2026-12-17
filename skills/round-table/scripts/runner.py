@@ -124,15 +124,20 @@ def take_notes(room):
         return notes
     for note in sorted(inbox.glob("*.md")):
         try:
-            text = note.read_text(encoding="utf-8", errors="replace").strip()
-            signed = secure.note_is_signed(note, note.read_text(encoding="utf-8", errors="replace"))
+            # One read: the text delivered is exactly the text whose signature was checked.
+            raw = note.read_text(encoding="utf-8", errors="replace")
+            text = raw.strip()
+            signed = secure.note_is_signed(note, raw)
             (inbox / "seen").mkdir(exist_ok=True)
             note.replace(inbox / "seen" / note.name)
-            sig = note.with_name(note.name + ".sig")
+        except OSError:
+            continue
+        sig = note.with_name(note.name + ".sig")
+        try:                                 # the note is already read and moved: never lose it here
             if sig.is_file():
                 sig.replace(inbox / "seen" / sig.name)
         except OSError:
-            continue
+            pass
         if text:
             notes.append(text if signed else secure.UNVERIFIED + text)
     return notes

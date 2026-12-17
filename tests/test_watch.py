@@ -143,6 +143,20 @@ class RoomTests(WatchCase):
             self.assertNotEqual(before, watch.stamp(folder))
             self.assertTrue(watch.room_state(folder)["items"][0]["seen"])
 
+    def test_a_note_survives_a_failed_signature_move(self):
+        # RT-030: once the note was in seen/, a failed .sig move dropped it without delivery.
+        folder = self.room("read", [])
+        real_replace = Path.replace
+
+        def flaky(self_path, target):
+            if str(self_path).endswith(".sig"):
+                raise PermissionError("in use")
+            return real_replace(self_path, target)
+        with patch.dict(os.environ, {"ROUNDTABLE_HOME": str(self.base)}):
+            sign(folder / "inbox", "a.md", "keep me")
+            with patch.object(Path, "replace", flaky):
+                self.assertEqual(ask.take_notes("read"), ["keep me"])
+
     def test_an_unsigned_or_tampered_note_is_marked_untrusted(self):
         # A file dropped into the inbox by another process (or a guest with a shell) must not
         # reach the host as if the user typed it.

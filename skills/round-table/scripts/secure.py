@@ -167,8 +167,11 @@ def sign_note(home: Path, name: str, text: str) -> str:
 def note_is_signed(note: Path, text: str) -> bool:
     sig = note.with_name(note.name + ".sig")
     try:
-        given = sig.read_text(encoding="utf-8").strip()
+        given = sig.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
+        return False
+    # compare_digest raises TypeError on non-ASCII text; a bad signature is just unsigned.
+    if not re.fullmatch(r"[0-9a-f]{64}", given):
         return False
     return hmac.compare_digest(given, sign_note(_home_of(note.parent), note.name, text))
 
@@ -202,14 +205,22 @@ SECRET_PATTERNS = [
         r"""(?i)\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|client[_-]?secret)\b\s*[:=]\s*["']([^"'\s$<>{}]{8,})["']""")),
     ("connection-string", re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^\s:/@]+:[^\s@/]{4,}@")),
 ]
-# Obvious placeholders are not secrets.
+# Obvious placeholders are not secrets. Checked against the value itself.
 PLACEHOLDER = re.compile(r"(?i)(?:x{6,}|example|placeholder|changeme|dummy|your[_-]|<[^>]+>|\*{4,}|redacted|fake|test)")
+# Around a password assignment only whole words count: "latest" or "contest" in a comment beside a
+# real password must not wave it through, while "test_db = {password: ...}" still does.
+PLACEHOLDER_NEARBY = re.compile(r"(?i)(?<![a-z0-9])(?:example|placeholder|changeme|dummy|redacted|fake|test|tests|"
+                                r"mock|sample)(?![a-z0-9])|<[^>]+>|x{6,}|\*{4,}")
+# Kinds whose value is the secret itself, with no fixed vendor prefix: show only the length.
+NO_PREFIX = {"password-assignment", "connection-string"}
 SKIP_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".gz", ".woff", ".woff2",
                  ".ttf", ".mp3", ".mp4", ".mov", ".lock", ".min.js", ".map"}
 MAX_SCAN_BYTES = 2_000_000
 
 
-def redact(value: str) -> str:
+def redact(value: str, kind: str = "") -> str:
+    if kind in NO_PREFIX:
+        return "…" + str(len(value))       # a password's first characters are part of the password
     return value[:4] + "…" + str(len(value)) if len(value) > 8 else "…"
 
 
@@ -222,28 +233,55 @@ def scan_text(text: str, label: str = "<text>") -> list[dict]:
             for match in pattern.finditer(line):
                 value = match.group(match.lastindex or 0)
                 context = line[max(0, match.start() - 20):match.end() + 20]
-                if PLACEHOLDER.search(value) or (kind == "password-assignment" and PLACEHOLDER.search(context)):
+                if PLACEHOLDER.search(value) or (kind == "password-assignment" and PLACEHOLDER_NEARBY.search(context)):
                     continue
-                hits.append({"file": label, "line": number, "kind": kind, "preview": redact(value)})
+                hits.append({"file": label, "line": number, "kind": kind, "preview": redact(value, kind)})
     return hits
 
 
-def scan_files(root: Path, paths, ignore: list[str] | None = None) -> list[dict]:
+def decode_for_scan(data: bytes) -> str | None:
+    """Text to scan, or None for binary. UTF-16 files (common for .env and config on Windows) are
+    full of NUL bytes but are text, so they are decoded rather than skipped."""
+    for bom, codec in ((b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be")):
+        if data.startswith(bom):
+            return data[len(bom):].decode(codec, errors="replace")
+    if b"\0" in data[:8192]:
+        return None
+    return data.decode("utf-8", errors="replace")
+
+
+def scan_files(root: Path, paths, ignore: list[str] | None = None, skipped: list | None = None) -> list[dict]:
+    """Secret hits in these files. Files that could not be scanned (binary type, too big, a link,
+    unreadable) are appended to `skipped` as {file, why}, so a caller can keep them out of what is
+    sent instead of treating them as clean."""
     hits = []
+    note = (lambda rel, why: skipped.append({"file": rel, "why": why})) if skipped is not None else (lambda *a: None)
     for rel in paths:
         rel = str(rel).replace("\\", "/")
-        if ignored(rel, ignore or []) or any(rel.lower().endswith(s) for s in SKIP_SUFFIXES):
+        if ignored(rel, ignore or []):
+            continue
+        if any(rel.lower().endswith(s) for s in SKIP_SUFFIXES):
+            note(rel, "binary or generated file type")
             continue
         path = Path(root) / rel
         try:
-            if not path.is_file() or path.is_symlink() or path.stat().st_size > MAX_SCAN_BYTES:
+            if path.is_symlink():
+                note(rel, "symbolic link")
+                continue
+            if not path.is_file():
+                continue
+            if path.stat().st_size > MAX_SCAN_BYTES:
+                note(rel, f"larger than {MAX_SCAN_BYTES // 1_000_000} MB")
                 continue
             data = path.read_bytes()
         except OSError:
+            note(rel, "unreadable")
             continue
-        if b"\0" in data[:8192]:
+        text = decode_for_scan(data)
+        if text is None:
+            note(rel, "binary content")
             continue
-        hits += scan_text(data.decode("utf-8", errors="replace"), rel)
+        hits += scan_text(text, rel)
     return hits
 
 

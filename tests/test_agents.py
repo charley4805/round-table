@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -131,6 +133,36 @@ class ContextTests(AgentCase):
         code, out = self.run_table("--no-cross-exam", "--allow-secrets")
         self.assertEqual(code, 0, out)
 
+    def test_repo_map_keeps_no_secret_tokens_or_ignored_files(self):
+        # RT-027: a key in a string literal was saved to the on-disk repo map, ignored files included.
+        (self.repo / "config.py").write_text("KEY = 'AKIA" + "QWERTYUIOPASDFGH'\ncheck_access(1)\n")
+        (self.repo / "private.py").write_text("hidden_symbol = 1\n")
+        rmap = C.repo_map(self.repo, self.home, lambda p: p == "private.py")
+        self.assertNotIn("private.py", rmap)
+        self.assertNotIn("AKIA" + "QWERTYUIOPASDFGH", rmap["config.py"]["refs"])
+        cache = next((self.home / "cache").rglob("map.json")).read_text()
+        self.assertNotIn("QWERTYUIOPASDFGH", cache)
+
+    def test_large_files_are_read_only_up_to_the_cap(self):
+        # RT-016: the whole file was read into memory before the slice.
+        big = self.repo / "big.py"
+        big.write_bytes(b"x = 1\n" * 1000)
+        with patch.object(C, "MAX_FILE_BYTES", 100):
+            self.assertEqual(len(C._head(big)), 100)
+
+    def test_cache_write_failure_does_not_stop_the_map(self):
+        # RT-010: a shared fixed temp name raced, and a failed save aborted the review.
+        with patch.object(C.secure, "private_write", side_effect=PermissionError("in use")):
+            rmap = C.repo_map(self.repo, self.home)
+        self.assertIn("auth.py", rmap)
+
+    def test_files_beyond_the_map_cap_are_reported(self):
+        # RT-028: files past MAX_MAP_FILES were dropped from the caller search without a word.
+        sc = table.scope(type("A", (), {"plan": None, "paths": None, "base": "HEAD"})(), self.repo, [])
+        with patch.object(C, "MAX_MAP_FILES", 1):
+            ctx = C.plan(self.repo, self.home, sc, lambda p: False)
+        self.assertTrue(any("repo map" in o["why"] for o in ctx["omitted"]), ctx["omitted"])
+
     def test_ignored_files_are_never_added_as_context(self):
         (self.repo / ".roundtableignore").write_text("api.py\n")
         code, out = self.run_table("--no-cross-exam")
@@ -222,6 +254,18 @@ class MemoryTests(AgentCase):
         code, out4 = self.run_table("--no-cross-exam", "--no-memory")
         self.assertEqual(out4["suppressed_known_non_issues"], 0)
 
+    def test_reversing_a_rejection_lifts_its_suppression(self):
+        # RT-011: reject then accept left the non_issue entry active, so the defect stayed hidden.
+        code, out = self.run_table("--no-cross-exam")
+        data = json.loads(Path(out["table"]).read_text())
+        sqli = next(i for i in data["issues"] if i["category"] == "security")
+        self.main("dispose", "--run", out["run"], "--id", sqli["id"], "--verdict", "reject", "--note", "fine")
+        self.main("dispose", "--run", out["run"], "--id", sqli["id"], "--verdict", "accept")
+        kinds = [e["kind"] for e in M.load(self.home, self.repo)["entries"]]
+        self.assertNotIn("non_issue", kinds)
+        code, out2 = self.run_table("--no-cross-exam")
+        self.assertEqual(out2["suppressed_known_non_issues"], 0)
+
     def test_an_accepted_issue_becomes_a_blind_spot_for_the_families_that_missed_it(self):
         code, out = self.run_table("--no-cross-exam")
         data = json.loads(Path(out["table"]).read_text())
@@ -307,6 +351,21 @@ class PortabilityTests(unittest.TestCase):
                     elif depth and tok.type != tokenize.FSTRING_MIDDLE and "\\" in tok.string:
                         bad.append(f"{path.name}:{tok.start[0]}")
         self.assertEqual(bad, [])
+
+
+class RunOneTests(unittest.TestCase):
+    def test_a_timeout_is_not_held_open_by_a_grandchild(self):
+        # RT-020: after a timeout, communicate() waited forever on a child the test had started.
+        scratch = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(scratch, ignore_errors=True))
+        test = scratch / "t.py"
+        test.write_text("import subprocess, sys, time\n"
+                        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                        "time.sleep(60)\n")
+        started = time.time()
+        out = S.run_one([sys.executable, "{file}"], scratch, test, 2)
+        self.assertEqual(out["status"], "timeout")
+        self.assertLess(time.time() - started, 40)
 
 
 class ScenarioTests(AgentCase):

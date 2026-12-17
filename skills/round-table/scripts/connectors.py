@@ -118,6 +118,12 @@ def markdown(table: dict) -> str:
     if table.get("incomplete_parts"):
         out += [f"> **Not fully reviewed:** no reviewer completed part(s) {table['incomplete_parts']} "
                 f"(blocked or failed). Fewer issues there does not mean fewer defects.", ""]
+    for warning in table.get("warnings") or []:
+        out += [f"> **Warning:** {warning}", ""]
+    if table.get("unscanned"):
+        out += ["> **Not reviewed (could not be secret-scanned, so not sent):** " +
+                ", ".join(f"`{u['file']}` ({u['why']})" for u in table["unscanned"][:20]) +
+                (" …" if len(table["unscanned"]) > 20 else ""), ""]
     out += ["## Issues", ""]
     out += [issue_markdown(i) + "\n" for i in live] or ["No issues.\n"]
     if disputed:
@@ -195,7 +201,12 @@ def gh(*args, stdin: str | None = None) -> str:
     exe = shutil.which("gh")
     if not exe:
         raise ConnectorError("the GitHub CLI (gh) is not installed or not on PATH; install it and run `gh auth login`")
-    proc = subprocess.run([exe, *args], input=stdin.encode() if stdin else None, capture_output=True, timeout=60)
+    try:
+        proc = subprocess.run([exe, *args], input=stdin.encode() if stdin else None, capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise ConnectorError("gh " + " ".join(args[:3]) + " timed out after 60 s")
+    except OSError as e:
+        raise ConnectorError(f"could not run gh: {e}")
     if proc.returncode:
         raise ConnectorError("gh " + " ".join(args[:3]) + " failed: " +
                              proc.stderr.decode("utf-8", errors="replace").strip()[:400])
@@ -291,25 +302,38 @@ def env(name: str) -> str:
 
 
 def https(url: str) -> str:
-    if urllib.parse.urlparse(url).scheme != "https":
-        raise ConnectorError(f"refusing a non-https endpoint: {url[:60]}")
+    # The URL itself is never echoed: for a webhook the path (or a prefix of it) is the credential.
+    scheme = urllib.parse.urlparse(url).scheme
+    if scheme != "https":
+        raise ConnectorError(f"refusing a non-https endpoint (scheme {scheme or 'missing'!r})")
     return url.rstrip("/")
 
 
-def http(method: str, url: str, body=None, headers=None, timeout=30):
+def http(method: str, url: str, body=None, headers=None, timeout=30, *, secret_path=False, expect_json=True):
+    """One HTTPS request. secret_path: the URL path is a credential (webhooks), so errors name only
+    the host. expect_json=False: any 2xx body counts as success (Slack answers with plain 'ok')."""
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(https(url), data=data, method=method,
                                  headers={"Content-Type": "application/json", "Accept": "application/json",
                                           **(headers or {})})
+    parts = urllib.parse.urlparse(url)
+    where = parts.netloc if secret_path else parts.netloc + parts.path
     try:
         with urllib.request.urlopen(req, timeout=timeout) as reply:
             raw = reply.read()
-            return json.loads(raw) if raw.strip() else {}
     except urllib.error.HTTPError as e:
-        raise ConnectorError(f"{method} {urllib.parse.urlparse(url).path} -> HTTP {e.code}: "
-                             f"{e.read().decode('utf-8', errors='replace')[:300]}")
+        detail = "" if secret_path else ": " + e.read().decode("utf-8", errors="replace")[:300]
+        raise ConnectorError(f"{method} {where} -> HTTP {e.code}{detail}")
     except urllib.error.URLError as e:
-        raise ConnectorError(f"{method} {urllib.parse.urlparse(url).netloc} failed: {e.reason}")
+        raise ConnectorError(f"{method} {parts.netloc} failed: {e.reason}")
+    except OSError as e:                     # a socket timeout while reading the reply
+        raise ConnectorError(f"{method} {parts.netloc} failed: {e}")
+    if not expect_json or not raw.strip():
+        return {}
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise ConnectorError(f"{method} {where} answered with something that is not JSON")
 
 
 def adf(text: str) -> dict:
@@ -380,7 +404,7 @@ def publish_webhook(conf: dict, table: dict, issues: list[dict], args) -> dict:
         {"tool": "round-table", "repo": Path(table["repo"]).name, "issues": issues}
     if not args.yes:
         return {"ok": True, "dry_run": True, "url_from": url_env, "body": body}
-    http("POST", env(url_env), body)
+    http("POST", env(url_env), body, secret_path=True, expect_json=False)
     return {"ok": True, "sent": len(issues)}
 
 
@@ -391,7 +415,13 @@ def publish_command(conf: dict, table: dict, issues: list[dict], args) -> dict:
     payload = json.dumps({"tool": "round-table", "repo": table["repo"], "issues": issues}, ensure_ascii=False)
     if not args.yes:
         return {"ok": True, "dry_run": True, "argv": argv, "issues": len(issues)}
-    proc = subprocess.run(argv, input=payload.encode(), capture_output=True, timeout=conf.get("timeout", 120))
+    timeout = conf.get("timeout", 120)
+    try:
+        proc = subprocess.run(argv, input=payload.encode(), capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ConnectorError(f"{argv[0]} did not finish within {timeout} s")
+    except OSError as e:
+        raise ConnectorError(f"could not run {argv[0]}: {e}")
     if proc.returncode:
         raise ConnectorError(f"{argv[0]} exited {proc.returncode}: "
                              f"{proc.stderr.decode('utf-8', errors='replace')[:300]}")
@@ -409,7 +439,7 @@ def publish(to: str, table: dict, folder: Path, args) -> dict:
             return {"ok": True, "file": str(path), "issues": len(issues)}
         if to == "sarif":
             path = Path(args.out) if args.out else folder / "report.sarif"
-            path.write_text(json.dumps(sarif(table, issues), indent=1), encoding="utf-8")
+            secure.private_write(path, json.dumps(sarif(table, issues), indent=1))
             return {"ok": True, "file": str(path), "issues": len(issues)}
         if to == "json":
             path = Path(args.out) if args.out else folder / "issues.json"

@@ -17,6 +17,10 @@ import json
 import re
 import subprocess
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import secure  # noqa: E402
 
 CODE_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".java", ".kt", ".rb", ".php",
                  ".cs", ".rs", ".swift", ".scala", ".sql", ".dart", ".vue", ".svelte"}
@@ -32,6 +36,12 @@ DEFINES = [
                r"[\w.\"]*?([A-Za-z_][A-Za-z0-9_]{2,})\"?\s*[(\s]", re.M | re.I),
 ]
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]{3,}")
+# Single-token credential shapes (AWS, GitHub, Slack, Google, Twilio...). A string literal holding a
+# key would otherwise be kept as a "reference" and written to the on-disk repo map.
+SECRET_TOKEN = re.compile("|".join(f"(?:{p.pattern})" for kind, p in secure.SECRET_PATTERNS
+                                   if kind not in ("password-assignment", "connection-string",
+                                                   "private-key", "slack-webhook")))
+MAP_VERSION = 2
 COMMON = {"self", "this", "None", "True", "False", "null", "undefined", "return", "const", "function", "class",
           "import", "from", "export", "default", "async", "await", "string", "number", "boolean", "print",
           "len", "range", "list", "dict", "Error", "Exception", "console", "require", "module", "exports",
@@ -82,11 +92,17 @@ def tracked_files(repo: Path) -> dict:
     return out
 
 
+def _head(path: Path) -> bytes:
+    """At most MAX_FILE_BYTES of a file, without reading the rest into memory."""
+    with open(path, "rb") as fh:
+        return fh.read(MAX_FILE_BYTES)
+
+
 def _content_id(repo: Path, path: str, blob: str) -> str:
     """The blob id, unless the working copy differs (then a hash of what is on disk)."""
     full = repo / path
     try:
-        data = full.read_bytes()[:MAX_FILE_BYTES]
+        data = _head(full)
     except OSError:
         return ""
     header = f"blob {len(data)}\0".encode()
@@ -110,39 +126,47 @@ def analyse(text: str) -> dict:
     for pattern in DEFINES:
         defs |= set(pattern.findall(text))
     defs = {d for d in defs if d not in COMMON}
-    refs = {w for w in IDENT.findall(text) if w not in COMMON} - defs
+    refs = {w for w in IDENT.findall(text) if w not in COMMON and not SECRET_TOKEN.search(w)} - defs
     score, labels = risk_of(text)
     return {"defs": sorted(defs)[:400], "refs": sorted(refs)[:3000], "risk": score, "risk_labels": labels}
 
 
-def repo_map(repo: Path, home: Path) -> dict:
-    """{path: {defs, refs, risk, risk_labels, id}} for code files, cached by content."""
+def repo_map(repo: Path, home: Path, ignored=None, stats: dict | None = None) -> dict:
+    """{path: {defs, refs, risk, risk_labels, id}} for code files, cached by content. Ignored files
+    are never read or cached. `stats` (if given) receives how many code files the cap left out."""
     repo = Path(repo).resolve()
     cache_file = _cache_dir(home, repo) / "map.json"
     try:
         cache = json.loads(cache_file.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         cache = {}
-    files = {p: b for p, b in tracked_files(repo).items() if Path(p).suffix.lower() in CODE_SUFFIXES}
+    files = {p: b for p, b in tracked_files(repo).items()
+             if Path(p).suffix.lower() in CODE_SUFFIXES and not (ignored and ignored(p))}
+    if stats is not None:
+        stats["mapped_limit"] = MAX_MAP_FILES
+        stats["not_mapped"] = max(0, len(files) - MAX_MAP_FILES)
     out, changed = {}, False
     for path, blob in list(files.items())[:MAX_MAP_FILES]:
         cid = _content_id(repo, path, blob)
         if not cid:
             continue
         hit = cache.get(path)
-        if isinstance(hit, dict) and hit.get("id") == cid:
+        if isinstance(hit, dict) and hit.get("id") == cid and hit.get("v") == MAP_VERSION:
             out[path] = hit
             continue
         try:
-            text = (repo / path).read_bytes()[:MAX_FILE_BYTES].decode("utf-8", errors="replace")
+            text = _head(repo / path).decode("utf-8", errors="replace")
         except OSError:
             continue
-        out[path] = {**analyse(text), "id": cid}
+        out[path] = {**analyse(text), "id": cid, "v": MAP_VERSION}
         changed = True
     if changed or set(cache) != set(out):
-        tmp = cache_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(out), encoding="utf-8")
-        tmp.replace(cache_file)
+        # Unique temp name and 0600 (private_write): two runs can share a home, and the cache is
+        # only an optimisation, so failing to save it never stops a review.
+        try:
+            secure.private_write(cache_file, json.dumps(out))
+        except OSError:
+            pass
     return out
 
 
@@ -182,14 +206,15 @@ def plan(repo: Path, home: Path, sc: dict, ignored, max_related: int = 12) -> di
              omitted: [{path, why}], risk: {path: {score, labels}}}.
     """
     repo = Path(repo).resolve()
-    rmap = repo_map(repo, home)
+    map_stats: dict = {}
+    rmap = repo_map(repo, home, ignored, map_stats)
     changed = list(sc["files"])
     risk = {}
     for path in changed:
         entry = rmap.get(path)
         if entry is None:
             try:
-                entry = analyse((repo / path).read_text(encoding="utf-8", errors="replace")[:MAX_FILE_BYTES])
+                entry = analyse(_head(repo / path).decode("utf-8", errors="replace"))
             except OSError:
                 entry = {"risk": 0, "risk_labels": [], "defs": []}
         diff_score, diff_labels = risk_of(sc.get("diffs", {}).get(path, ""))
@@ -209,7 +234,8 @@ def plan(repo: Path, home: Path, sc: dict, ignored, max_related: int = 12) -> di
     for path, entry in rmap.items():
         if path in changed_set or ignored(path):
             continue
-        used = sorted(s for s in symbols if s in set(entry["refs"]))
+        refs = set(entry["refs"])           # once per file, not once per symbol
+        used = sorted(s for s in symbols if s in refs)
         if used:
             why = "calls or uses " + ", ".join(used[:4]) + (" …" if len(used) > 4 else "")
             candidates[path] = {"path": path, "why": why, "symbols": used,
@@ -230,6 +256,10 @@ def plan(repo: Path, home: Path, sc: dict, ignored, max_related: int = 12) -> di
     ranked = sorted(candidates.values(), key=lambda c: -c["score"])
     related = [{k: c[k] for k in ("path", "why", "symbols", "risk")} for c in ranked[:max_related]]
     omitted = [{"path": c["path"], "why": c["why"]} for c in ranked[max_related:max_related + 50]]
+    if map_stats.get("not_mapped"):
+        # Said out loud: the caller search did not cover the whole repository.
+        omitted.append({"path": f"({map_stats['not_mapped']} code files)",
+                        "why": f"beyond the {map_stats['mapped_limit']}-file repo map, so callers there were not searched"})
     return {"order": order, "related": related, "omitted": omitted, "risk": risk}
 
 

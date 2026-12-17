@@ -116,7 +116,14 @@ def remove(home: Path, repo: Path, entry_id: str) -> bool:
 # ---------------------------------------------------------------- learning from dispositions
 
 def learn(home: Path, repo: Path, issue: dict, verdict: str, note: str, all_seats: list[str], run: str) -> list[dict]:
-    """What one accept/reject teaches. Returns the entries added."""
+    """What one accept/reject teaches. Returns the entries added. A new call on the same issue
+    replaces what the earlier call taught: a reversed rejection must not keep suppressing the defect."""
+    data = load(home, repo)
+    kept = [e for e in data["entries"]
+            if not ((e.get("source") or {}).get("run") == run and (e.get("source") or {}).get("issue") == issue.get("id"))]
+    if len(kept) != len(data["entries"]):
+        data["entries"] = kept
+        save(home, repo, data)
     added = []
     source = {"run": run, "issue": issue.get("id"), "verdict": verdict}
     if verdict == "reject":

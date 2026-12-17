@@ -87,6 +87,35 @@ class SecureTests(unittest.TestCase):
         hits = secure.scan_text('{"pad": "' + "a" * 5000 + '", "aws": "' + key + '"}')
         self.assertEqual([h["kind"] for h in hits], ["aws-access-key"])
 
+    def test_password_beside_a_word_containing_test_is_still_a_secret(self):
+        # RT-024: "latest" in a comment used to wave a real password through.
+        hits = secure.scan_text('password = "Pr0dR34lPw9"  # latest rotation')
+        self.assertEqual([h["kind"] for h in hits], ["password-assignment"])
+        self.assertEqual(secure.scan_text('test_db = {password: "Pr0dR34lPw9"}'), [])
+
+    def test_password_preview_shows_only_the_length(self):
+        # RT-032: the first four characters of a password are part of the password.
+        hit = secure.scan_text('password = "hunter2hunter2"')[0]
+        self.assertEqual(hit["preview"], "…14")
+        self.assertTrue(secure.scan_text("aws = 'AKIA" + "QWERTYUIOPASDFGH'")[0]["preview"].startswith("AKIA"))
+
+    def test_utf16_files_are_scanned_and_unreadable_files_are_reported(self):
+        # RT-012: a UTF-16 .env was skipped as binary, and skipped files passed as clean.
+        (self.root / ".env").write_bytes(b"\xff\xfe" + ("AWS=AKIA" + "QWERTYUIOPASDFGH\n").encode("utf-16-le"))
+        (self.root / "blob.dat").write_bytes(b"\0\1\2binary")
+        (self.root / "icon.png").write_bytes(b"png")
+        skipped = []
+        hits = secure.scan_files(self.root, [".env", "blob.dat", "icon.png"], [], skipped)
+        self.assertEqual([h["file"] for h in hits], [".env"])
+        self.assertEqual(sorted(s["file"] for s in skipped), ["blob.dat", "icon.png"])
+
+    def test_a_non_ascii_signature_is_unsigned_not_a_crash(self):
+        # RT-021: compare_digest raised TypeError on non-ASCII text and broke note collection.
+        inbox = self.root / "home" / "rooms" / "task" / "inbox"
+        note = secure.write_signed_note(inbox, "n.md", "hello")
+        note.with_name("n.md.sig").write_text("é" * 64, encoding="utf-8")
+        self.assertFalse(secure.note_is_signed(note, "hello"))
+
     def test_secret_scan_finds_real_shapes_and_skips_placeholders(self):
         text = "\n".join([
             "aws = 'AKIAQWERTYUIOPASDFGH'",

@@ -229,11 +229,25 @@ def run_one(cmd_template: list[str], scratch: Path, test: Path, timeout: int) ->
         out, _ = proc.communicate(timeout=timeout)
         status = "passed" if proc.returncode == 0 else "failed"
     except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            # kill() ends only the direct child, and a test's own children would keep the pipe open,
+            # so end the whole tree first (it cannot be found once the parent is gone).
+            try:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=30)
+            except (OSError, subprocess.SubprocessError):
+                pass
         try:
             os.killpg(proc.pid, signal.SIGKILL) if os.name != "nt" else proc.kill()
         except OSError:
             proc.kill()
-        out, _ = proc.communicate()
+        try:
+            out, _ = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            # A grandchild that escaped the kill still holds the pipe: stop waiting for it.
+            for stream in (proc.stdout, proc.stderr):
+                if stream:
+                    stream.close()
+            out = b"(output not collected: a process the test started kept running after the timeout)"
         status = "timeout"
     text = (out or b"").decode("utf-8", errors="replace")
     return {"status": status, "output": text[-4000:], "seconds": round(time.time() - started, 1)}
@@ -325,7 +339,15 @@ def run(args, table) -> dict:
     sc = table.scope(args, repo, ignore)
     if not sc["files"]:
         raise ScenarioError("nothing to design tests for: no changed files (pass --base or --paths)")
-    hits = secure.scan_files(repo, sc["files"], ignore)
+    unscanned: list = []
+    hits = secure.scan_files(repo, sc["files"], ignore, unscanned)
+    if unscanned:                     # not clean, just unknown: keep them out of the briefs
+        gone = {u["file"] for u in unscanned}
+        sc["files"] = [f for f in sc["files"] if f not in gone]
+        for f in gone:
+            sc["diffs"].pop(f, None)
+        if not sc["files"]:
+            raise ScenarioError("nothing left: no file in scope could be secret-scanned")
     if hits and not args.allow_secrets:
         raise ScenarioError("the secret scan flagged files in scope, so nothing was sent: " + "; ".join(
             f"{h['file']}:{h['line']} {h['kind']}" for h in hits[:8]))
@@ -336,10 +358,16 @@ def run(args, table) -> dict:
         raise ScenarioError("--test-cmd must contain {file}, e.g. \"python -m pytest -q {file}\"")
 
     seats = table.choose_seats(args, config)
-    run_root = secure.private_dir(Path(args.out).resolve() if args.out else home / "tables" /
-                                  ("scenarios-" + table.now_id(repo.name)))
+    wanted = Path(args.out).resolve() if args.out else home / "tables" / ("scenarios-" + table.now_id(repo.name))
+    if wanted == repo or repo in wanted.parents:
+        # The scratch copy goes under the run folder: inside the repo, copytree would copy it into itself.
+        raise ScenarioError("keep the scenario run's records outside the repository (--out)")
+    run_root = secure.private_dir(wanted)
     ctx = C.plan(repo, home, sc, lambda p: secure.ignored(p, ignore))
-    related_hits = secure.scan_files(repo, [r["path"] for r in ctx["related"]], ignore)
+    related_unscanned: list = []
+    related_hits = secure.scan_files(repo, [r["path"] for r in ctx["related"]], ignore, related_unscanned)
+    gone = {u["file"] for u in related_unscanned}
+    ctx["related"] = [r for r in ctx["related"] if r["path"] not in gone]
     if related_hits and not args.allow_secrets:
         raise ScenarioError("the secret scan flagged related files the designers would be pointed at, so nothing "
                             "was sent: " + "; ".join(f"{h['file']}:{h['line']} {h['kind']}" for h in related_hits[:8]))

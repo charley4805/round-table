@@ -219,6 +219,23 @@ class FindingsTests(unittest.TestCase):
         self.assertEqual(len(issues), 2)
         self.assertEqual(sorted(i["found_by"][0] for i in issues), ["claude", "codex"])
 
+    def test_a_quote_spanning_a_blank_line_is_anchored(self):
+        # RT-019: blank lines left a double space in the search text, so such quotes never matched.
+        (self.repo / "gap.py").write_text("x = 1\n\ny = 2\n")
+        f, _ = F.normalize_finding({"path": "gap.py", "line_start": 1, "line_end": 3, "quote": "x = 1\n\ny = 2",
+                                    "evidence": "e", "title": "t"}, "codex", 1)
+        self.assertEqual(F.anchor(f, self.repo)["anchor"], "anchored")
+
+    def test_untrusted_paths_are_checked_before_touching_the_filesystem(self):
+        # RT-018: resolving //host/share on Windows opens an SMB connection before the check.
+        from unittest import mock
+        with mock.patch.object(F.Path, "resolve", autospec=True, wraps=F.Path.resolve) as resolve:
+            for bad in ("//attacker.example/share/x.py", "\\\\attacker\\share\\x.py", "C:relative.py"):
+                self.assertIsNone(F.safe_path(self.repo, bad), bad)
+            touched = [str(c.args[0]) for c in resolve.call_args_list]
+        self.assertFalse([t for t in touched if "attacker" in t], touched)
+        self.assertEqual(F.safe_path(self.repo, str(self.repo.resolve() / "app.py")), self.repo.resolve() / "app.py")
+
     def test_scores_from_cross_examination(self):
         base = {"found_by": ["codex"], "anchor": "anchored", "severity": "high", "path": "a", "line_start": 1}
         self.assertEqual(F.score({**base, "cross_exam": {"verdict": "confirmed"}}, 3)["confidence"], "high")
@@ -381,6 +398,44 @@ class TableTests(unittest.TestCase):
         self.assertEqual(len(rules), 1)
         self.assertTrue(rules[0].startswith("Read(") and rules[0].endswith("/secrets/**)"), rules)
 
+    def test_files_the_scan_cannot_read_are_dropped_and_listed(self):
+        # RT-012: binary or oversized files stayed in scope unscanned and went to every reviewer.
+        (self.repo / "blob.dat").write_bytes(b"\0\1secret-bytes")
+        code, out = self.run_table("--no-cross-exam")
+        self.assertEqual(code, 0, out)
+        self.assertIn("blob.dat (binary content)", out["not_scanned"])
+        data = json.loads(Path(out["table"]).read_text())
+        self.assertNotIn("blob.dat", data["scope"]["files"])
+        self.assertFalse(any("blob.dat" in b.read_text() for b in Path(out["run"]).glob("brief-*.md")))
+        self.assertIn("Not reviewed", Path(out["report"]).read_text())
+
+    def test_codex_warning_when_files_are_ignored(self):
+        # RT-013: codex cannot be denied reads; the user must be told when that matters.
+        (self.repo / ".roundtableignore").write_text("notes.md\n")
+        code, out = self.run_table("--no-cross-exam")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(any("Codex cannot be denied reads" in w for w in out["warnings"]))
+        self.assertIn("Codex cannot be denied reads", Path(out["report"]).read_text())
+        code, out = self.run_table("--no-cross-exam", "--seats", "gemini,claude")
+        self.assertEqual(out["warnings"], [])
+
+    def test_out_inside_the_repo_is_refused_before_anything_is_created(self):
+        # RT-033: the folder was created inside the repository, then refused.
+        code, out = self.run_table("--out", str(self.repo / "reviews" / "run1"))
+        self.assertEqual(code, 2)
+        self.assertFalse((self.repo / "reviews").exists())
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_an_untracked_link_out_of_the_repo_is_never_inlined(self):
+        # RT-022: an untracked symlink's target was pasted into every brief, unscanned.
+        outside = Path(self.tmp.name).parent / "rt-outside-data.txt"
+        outside.write_text("CONFIDENTIAL EXPORT\n")
+        self.addCleanup(outside.unlink)
+        (self.repo / "data.txt").symlink_to(outside)
+        code, out = self.run_table("--no-cross-exam")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(any("CONFIDENTIAL" in b.read_text() for b in Path(out["run"]).glob("brief-*.md")))
+
     def test_large_scope_is_split_into_parts(self):
         for n in range(5):
             (self.repo / f"m{n}.py").write_text(f"x{n} = {n}\n" * 200)
@@ -461,6 +516,51 @@ class ConnectorTests(unittest.TestCase):
         self.assertIn("SQL injection", payload["body"])
         self.assertNotIn("Secret rejected finding", payload["body"])
         self.assertNotIn("hidden.py", payload["body"])
+
+    def test_slack_plain_ok_reply_counts_as_sent(self):
+        # RT-014: Slack answers "ok"; json.loads(b"ok") raised after the message was delivered.
+        from unittest import mock
+        reply = mock.MagicMock()
+        reply.__enter__.return_value.read.return_value = b"ok"
+        with mock.patch.object(connectors.urllib.request, "urlopen", return_value=reply), \
+                patch.dict(os.environ, {"HOOK": "https://hooks.example.com/services/T0/B0/SECRETTOKEN"}):
+            out = connectors.publish_webhook({"url_env": "HOOK", "format": "slack"}, self.table, [self.issue],
+                                             self.args(yes=True))
+        self.assertEqual(out, {"ok": True, "sent": 1})
+
+    def test_webhook_errors_never_show_the_url_path(self):
+        # RT-015: the path of a webhook URL is its credential.
+        from unittest import mock
+        error = connectors.urllib.error.HTTPError("u", 404, "no", {}, io.BytesIO(b"no_service"))
+        with mock.patch.object(connectors.urllib.request, "urlopen", side_effect=error), \
+                patch.dict(os.environ, {"HOOK": "https://hooks.example.com/services/T0/B0/SECRETTOKEN"}):
+            with self.assertRaises(connectors.ConnectorError) as raised:
+                connectors.publish_webhook({"url_env": "HOOK"}, self.table, [self.issue], self.args(yes=True))
+        self.assertNotIn("SECRETTOKEN", str(raised.exception))
+        self.assertIn("hooks.example.com", str(raised.exception))
+        with patch.dict(os.environ, {"HOOK": "http://hooks.example.com/services/T0/B0/SECRETTOKEN"}):
+            with self.assertRaises(connectors.ConnectorError) as raised:
+                connectors.publish_webhook({"url_env": "HOOK"}, self.table, [self.issue], self.args(yes=True))
+        self.assertNotIn("SECRETTOKEN", str(raised.exception))
+
+    def test_command_connector_failures_are_reported_not_raised(self):
+        # RT-025: a missing program or a timeout escaped as a traceback.
+        with self.assertRaises(connectors.ConnectorError):
+            connectors.publish_command({"argv": ["no-such-program-rt-xyz"]}, self.table, [self.issue], self.args(yes=True))
+        with self.assertRaises(connectors.ConnectorError) as raised:
+            connectors.publish_command({"argv": [sys.executable, "-c", "import time; time.sleep(30)"], "timeout": 1},
+                                       self.table, [self.issue], self.args(yes=True))
+        self.assertIn("did not finish", str(raised.exception))
+
+    def test_sarif_is_written_privately(self):
+        # RT-026: the SARIF report used the default umask, unlike the other reports.
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(folder, ignore_errors=True))
+        out = connectors.publish("sarif", self.table, folder, self.args())
+        self.assertTrue(out["ok"])
+        if os.name != "nt":
+            self.assertEqual(os.stat(out["file"]).st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(Path(out["file"]).read_text())["version"], "2.1.0")
 
     def test_github_dry_run_never_posts(self):
         calls = []

@@ -47,6 +47,18 @@ Round Table reviewed its own changes since the Council fork (`cca2c0c..HEAD`, cl
 | `scenarios.py` did not import on Python 3.10/3.11 (backslash in an f-string expression) | Rewritten; a test scans every script for 3.12-only f-string syntax | `test_no_backslash_inside_an_f_string_expression` |
 | The viewer page, which holds the API token, was served to any local GET | The printed address carries a launch key, traded for an HttpOnly, SameSite=Strict cookie | `test_the_page_holding_the_token_needs_the_launch_key` |
 
+The 24 medium and low findings from the same run were then checked the same way. All held (RT-023 is RT-008 again) and all are fixed, each with a regression test that fails on the old code (RT-017 is a speed fix with no test; RT-022's test needs symlinks, so it runs on Linux and macOS only):
+
+| Area | Fixes |
+|---|---|
+| Secret gate | Files the scan cannot read (binary, over 2 MB, links) leave the scope and are listed as not reviewed; UTF-16 files are decoded and scanned; untracked links are never inlined; `latest` beside a password no longer marks it a placeholder; password and connection-string previews show only the length; a non-ASCII note signature is unsigned, not a crash |
+| Codex reads | The result and the report warn when `.roundtableignore` is in use and codex is seated (its sandbox cannot deny reads) |
+| Findings | A path from a reviewer is checked as text before the filesystem is touched (no SMB lookup of `//host/share`); quotes spanning a blank line anchor |
+| Context | Repo-map cache written privately with a unique temp name, and a failed save never stops a review; files read only up to the cap; ignored files and credential-shaped tokens are not mapped or cached; files beyond the map cap are reported; caller search builds each file's set once |
+| Memory | A new verdict on an issue replaces what the earlier verdict taught |
+| Connectors | Slack's plain `ok` counts as sent; webhook errors name only the host; timeouts and missing programs become errors, not tracebacks; SARIF written 0600 |
+| Runners | A note's signature is checked on the exact text delivered; a failed `.sig` move no longer drops the note; a test timeout kills the process tree and never waits forever on a grandchild; run folders inside the repository are refused before anything is created |
+
 ## Not yet verified live
 
 These depend on real CLI behavior that fake CLIs cannot prove. Run each once on a current install before relying on it:
